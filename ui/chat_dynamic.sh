@@ -8,6 +8,16 @@ export OMP_PLACES="${OMP_PLACES:-cores}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# shellcheck source=platform_env.sh
+source "${SCRIPT_DIR}/platform_env.sh"
+THREADS="${THREADS:-$(dee_default_threads)}"
+# Linux/N100: 152 hot experts/layer keeps 0 MiB swap on 16 GB. macOS: ask for
+# all 256 and let the CLI's [MEM-GUARD] cap it to the available unified memory.
+if [[ "${DEE_OS}" == "Darwin" ]]; then
+  HOT_EXPERTS="${HOT_EXPERTS:-256}"
+else
+  HOT_EXPERTS="${HOT_EXPERTS:-152}"
+fi
 
 has_think_opt=0
 has_temp=0
@@ -61,9 +71,9 @@ exec "${CLI_BIN}" \
   "${MODEL_GGUF}" \
   --engram "${ENGRAM_FILE}" \
   --cache "${CACHE_FILE}" \
-  --threads 4 \
+  --threads "${THREADS}" \
   --sam-only \
-  --hot-experts 152 \
+  --hot-experts "${HOT_EXPERTS}" \
   --max-seq 16384 \
   --moe-top-p 1.00 \
   --gen 2048 \

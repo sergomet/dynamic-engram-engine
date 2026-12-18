@@ -16,7 +16,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
-#include <immintrin.h>
+#include "platform/simd.hpp"
 #include <memory>
 #include <stdexcept>
 #include <unistd.h>
@@ -148,7 +148,7 @@ public:
             }
         }
 
-        direct_fd = ::open(engram_gguf_path.c_str(), O_RDONLY | O_DIRECT);
+        direct_fd = ::n100::platform::open_direct_ro(engram_gguf_path);
         if (direct_fd < 0) direct_fd = ::open(engram_gguf_path.c_str(), O_RDONLY);
         if (direct_fd < 0) throw std::runtime_error("Cannot open Engram GGUF: " + engram_gguf_path);
 

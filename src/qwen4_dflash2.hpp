@@ -19,7 +19,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
-#include <immintrin.h>
+#include "platform/simd.hpp"
 #include <omp.h>
 #include <random>
 #include <stdexcept>

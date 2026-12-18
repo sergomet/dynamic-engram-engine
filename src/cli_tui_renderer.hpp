@@ -375,10 +375,14 @@ private:
 };
 
 inline bool copy_text_to_clipboard(const std::string &text) {
+#if defined(__APPLE__)
+    const char *cmds[1] = {"pbcopy >/dev/null 2>&1"}; // built into macOS
+#else
     const char *cmds[2] = {
         "xclip -selection clipboard >/dev/null 2>&1",
         "xsel --clipboard --input >/dev/null 2>&1"
     };
+#endif
     for (const char *cmd : cmds) {
         FILE *fp = ::popen(cmd, "w");
         if (!fp) continue;

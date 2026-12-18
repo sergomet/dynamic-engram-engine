@@ -25,7 +25,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
-#include <immintrin.h>
+#include "platform/simd.hpp"
 #include <memory>
 #include <omp.h>
 #include <string>
@@ -33,7 +33,7 @@
 #include <unistd.h>
 #include <vector>
 #ifdef __GLIBC__
-#include <malloc.h>
+#include "platform/os.hpp"
 #endif
 
 namespace n100 {
@@ -3349,9 +3349,7 @@ struct Qwen4MoeRuntime {
         igpu_h_chunk.shrink_to_fit();
         igpu_df_aux.clear();
         igpu_df_aux.shrink_to_fit();
-#ifdef __GLIBC__
-        malloc_trim(0);
-#endif
+        ::n100::platform::release_free_heap();
         return tot;
     }
 

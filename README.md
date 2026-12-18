@@ -73,13 +73,32 @@ Full tables, methodology, and honest caveats are documented in [BENCHMARK.md](BE
 - **Toolchain:** C++20 compiler (GCC 12+ or Clang 16+), CMake 3.20+, OpenMP, pthreads (no `liburing-dev` or `libvulkan-dev` needed)
 - **Optional:** Intel Vulkan driver (for iGPU DP4A prefill; disable with `--no-igpu`), `poppler-utils` (`pdftotext`) / `tesseract-ocr` (for PDF ingest)
 
+### Apple Silicon (M4) — experimental port
+
+- **OS / CPU:** macOS on Apple Silicon (`arm64`; developed on **Apple M4**, needs DotProd + I8MM + FP16)
+- **Toolchain:** Xcode Command Line Tools (Apple Clang), `brew install cmake libomp`
+- **What runs natively:** the hot decode kernels (A2-4L/A2-8L LUT GEMV/GEMM, Q8_0 × Q8_0 / Q4_0 × Q8_0 / Q6_K × Q8_K dot products, Q8_0 × f32 dense GEMV, Q8_0 activation quantizer, `lm_head` 1-bit sieve) have native NEON/SDOT implementations that are **bit-exact** with the AVX2 kernels; every other AVX2 kernel is translated by the vendored [SIMDe](https://github.com/simd-everywhere/simde) headers (`third_party/simde`, MIT).
+- **Differences vs Linux:** cold experts are read with a `pread` pool on `F_NOCACHE` descriptors (no `io_uring`), the Vulkan iGPU prefill is disabled (CPU `B=4` prefill), `--threads` defaults to the number of P-cores, and `--hot-experts` defaults to 256 and is capped by `[MEM-GUARD]` to the available unified memory.
+- **Numerical oracle:** `DEE_FORCE_SIMDE=1` switches the same binary back to the original AVX2 kernels (via SIMDe); `tools/model_parity.sh` runs fixed greedy prompts in both modes and checks that the generated text is identical.
+- **Status:** kernel-level parity and micro-benchmarks are in [BENCHMARK.md](BENCHMARK.md#4-apple-m4-kernel-parity--micro-benchmarks); full-model decode (`tok/s`, memory, thermals) on M4 has not been benchmarked yet.
+
 ## Quickstart (Step by Step)
 
-### 1. Install build tools (Ubuntu / Debian / Linux Mint)
+### 1. Install build tools
+
+Ubuntu / Debian / Linux Mint:
 ```bash
 sudo apt update && sudo apt install -y build-essential cmake
 # Optional, for PDF ingest:
 sudo apt install -y poppler-utils tesseract-ocr
+```
+
+macOS (Apple Silicon):
+```bash
+xcode-select --install
+brew install cmake libomp
+# Optional, for PDF ingest:
+brew install poppler tesseract tesseract-lang
 ```
 
 ### 2. Clone, check CPU, and build
@@ -88,10 +107,10 @@ git clone https://github.com/marcin-titkin/dynamic-engram-engine.git
 cd dynamic-engram-engine
 ./ui/setup_and_build.sh
 ```
-The script verifies required CPU flags (`AVX2`, `FMA3`, `F16C`, `AVX-VNNI`), compiles `dynamic_engram_cli`, and runs the `ctest` smoke suite.
+The script verifies required CPU features (`AVX2`, `FMA3`, `F16C`, `AVX-VNNI` on x86_64; `DotProd`, `I8MM`, `FP16` on Apple Silicon), compiles `dynamic_engram_cli`, and runs the `ctest` smoke and kernel-parity suites.
 
 ### 3. Download model files
-Model weights are **not** included in this repository. Download the `unsloth/Qwen4-35B-A3B` files from Hugging Face and place them like this:
+Model weights are **not** included in this repository. Download the two files below from the Hugging Face repo `unsloth/Qwen4-35B-A3B-GGUF` (~45 GB in total; the second `UD-Q4_K_M` shard is not needed) and place them like this:
 
 ```text
 /path/to/Qwen4-35B-A3B/
@@ -101,22 +120,30 @@ Model weights are **not** included in this repository. Download the `unsloth/Qwe
     └── Qwen4-35B-A3B-engram-Q8_0.gguf_file           (~21 GB)
 ```
 
+For example, with the Hugging Face CLI:
+```bash
+hf download unsloth/Qwen4-35B-A3B-GGUF \
+  UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+  engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file \
+  --local-dir /path/to/Qwen4-35B-A3B
+```
+
 ### 4. Build the one-time tiered v2 cache (~10 GB)
 ```bash
 export MODEL_DIR=/path/to/Qwen4-35B-A3B
 ./ui/build_cache.sh
 ```
-This creates `Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf.tiered_v2.n100cache` (a few minutes on an N100).
+This creates `Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf.tiered_v2.n100cache` (a few minutes on an N100). The same cache file is used on Linux and macOS.
 
 ### 5. Start chatting
 ```bash
 ./ui/start_engram_cli.sh
 ```
-*(Add `export MODEL_DIR=/path/to/Qwen4-35B-A3B` to your `~/.bashrc` if you don't want to set it in every terminal. You can also override `MODEL_GGUF`, `ENGRAM_FILE`, and `CACHE_FILE` individually.)*
+*(Add `export MODEL_DIR=/path/to/Qwen4-35B-A3B` to your `~/.bashrc` (`~/.zshrc` on macOS) if you don't want to set it in every terminal. You can also override `MODEL_GGUF`, `ENGRAM_FILE`, and `CACHE_FILE` individually.)*
 
 ## Usage & Manual Commands
 
-`ui/chat_dynamic.sh` defaults to `4T_PASSIVE`, `--sam-only`, `--hot-experts 152`, `--moe-top-p 1.00` (exact `K=8`), `--no-think`, and `--repeat-penalty 1.05`.
+`ui/chat_dynamic.sh` defaults to `4T_PASSIVE`, `--sam-only`, `--hot-experts 152`, `--moe-top-p 1.00` (exact `K=8`), `--no-think`, and `--repeat-penalty 1.05`. On macOS it uses one thread per P-core and `--hot-experts 256` (capped by `[MEM-GUARD]`); override with the `THREADS` / `HOT_EXPERTS` environment variables.
 
 ### Interactive chat (no document library)
 ```bash
@@ -153,6 +180,12 @@ ctest --test-dir build --output-on-failure
   --build-cache --threads 4
 ```
 
+### Full-model parity check (NEON vs AVX2 oracle, Apple Silicon)
+```bash
+MODEL_DIR=/path/to/Qwen4-35B-A3B ./tools/model_parity.sh
+# Options: GEN=128, MODES="neon", EXTRA_ARGS="--sam-only", THREADS=4, HOT_EXPERTS=152
+```
+
 ### Direct CLI options
 ```bash
 ./build/dynamic_engram_cli --help
@@ -161,16 +194,20 @@ ctest --test-dir build --output-on-failure
 ## Repository Layout
 
 - `src/` — Header-only C++20 runtime, SIMD/VNNI kernels, Vulkan DP4A prefill runner, GGUF tokenizer, and Dynamic User-Engram / QSA / SAM / MoE-FP modules.
-- `tools/` — `dynamic_engram_cli.cpp` interactive/batch CLI and standalone validation tools.
-- `tests/` — `dynamic_engram_smoke.test.cpp` unit & regression suite (`ctest`).
-- `ui/` — Helper and launch scripts (`setup_and_build.sh`, `build_cache.sh`, `chat_dynamic.sh`, `start_engram_cli.sh`) and icon.
+- `src/platform/` — Platform layer: `simd.hpp` (native AVX2 on x86_64, SIMDe on arm64, `DEE_FORCE_SIMDE=1` switch) and `os.hpp` (direct I/O, memory telemetry, QoS for Linux / macOS).
+- `src/neon/` — Native NEON kernels for Apple Silicon, bit-exact with their AVX2 counterparts.
+- `tools/` — `dynamic_engram_cli.cpp` interactive/batch CLI, standalone validation tools, and `model_parity.sh` (full-model NEON vs SIMDe check).
+- `tests/` — `dynamic_engram_smoke.test.cpp` unit & regression suite and `kernel_parity.test.cpp` (NEON vs AVX2-oracle bit-exactness + `--bench`), both run by `ctest`.
+- `third_party/simde/` — Vendored SIMDe v0.8.2 headers (MIT), used only on arm64.
+- `ui/` — Helper and launch scripts (`setup_and_build.sh`, `build_cache.sh`, `chat_dynamic.sh`, `start_engram_cli.sh`, shared `platform_env.sh` for Linux / macOS) and icon.
+- `.github/workflows/ci.yml` — CI build + tests on Linux x86_64, Linux arm64, and macOS arm64.
 - `assets/` — Repository hero banner (`banner.png`, `1280×640`, also sized for GitHub Social Preview) and live CLI screenshot (`cli-demo.png`).
 - `BENCHMARK.md` — Measured hardware numbers, caveats, and experiment summaries.
 
 ## Known Limitations
 
 - **Single-stream edge focus:** Designed for single-user interactive inference on constrained RAM, not multi-tenant serving or continuous batching.
-- **Architecture target:** Compiled with `-march=gracemont` (Intel N100 / Alder Lake-N); older CPUs without AVX-VNNI are not supported.
+- **Architecture target:** Compiled with `-march=gracemont` (Intel N100 / Alder Lake-N) on x86_64; older CPUs without AVX-VNNI are not supported. The Apple Silicon (`arm64`) port is experimental: correct and tested at kernel level, not yet benchmarked end-to-end.
 - **Sustained thermals:** Continuous multi-minute decode exceeds `72°C` on compact N100 cooling and induces EC/DPTF frequency cycling.
 - **No bundled weights:** You must supply your own Qwen4-35B-A3B GGUF, static Engram file, and tiered v2 cache (generated via `--build-cache`).
 

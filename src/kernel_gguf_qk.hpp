@@ -6,7 +6,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <immintrin.h>
+#include "platform/simd.hpp"
+#include "neon/neon_q8_0.hpp"
 #include <omp.h>
 #include <vector>
 
@@ -317,6 +318,9 @@ inline void quantize_row_q8_k(const float *x, BlockQ8K *dst, int K) noexcept {
 }
 
 inline float vec_dot_q6_k_q8_k_vnni(const uint8_t *row_src, const BlockQ8K *x_q8, int K) noexcept {
+#if DEE_ARCH_ARM64
+    if (DEE_NEON_ENABLED()) return neon::dot_q6_k_q8_k(row_src, x_q8, K);
+#endif
     const int nb = K / 256;
     const __m256i mask_0f = _mm256_set1_epi8(0x0F);
     const __m256i mask_03 = _mm256_set1_epi8(0x03);
@@ -599,6 +603,9 @@ inline void dequant_row_ggml(const uint8_t *src, uint32_t ggml_type, float *dst,
 }
 
 inline float vec_dot_q8_0_avx2(const uint8_t *row_src, const float *x, int K) noexcept {
+#if DEE_ARCH_ARM64
+    if (DEE_NEON_ENABLED()) return neon::dot_q8_0_f32(row_src, x, K);
+#endif
     const int nb = K / 32;
     __m256 acc = _mm256_setzero_ps();
     for (int b = 0; b < nb; ++b) {
@@ -630,6 +637,9 @@ struct BlockQ8_0 {
 };
 
 inline void quantize_row_q8_0_fast(const float *x, BlockQ8_0 *dst, int K) noexcept {
+#if DEE_ARCH_ARM64
+    if (DEE_NEON_ENABLED()) { neon::quantize_row_q8_0(x, dst, K); return; }
+#endif
     const int nb = K / 32;
     const __m256 sign_mask = _mm256_set1_ps(-0.0f);
     const __m256i v_m127 = _mm256_set1_epi8(-127);
@@ -671,6 +681,9 @@ inline void quantize_row_q8_0_fast(const float *x, BlockQ8_0 *dst, int K) noexce
 }
 
 inline float vec_dot_q8_0_q8_0_vnni(const uint8_t *row_src, const BlockQ8_0 *xq, int K) noexcept {
+#if DEE_ARCH_ARM64
+    if (DEE_NEON_ENABLED()) { float r; neon::dot_q8_0_q8_0<1>(row_src, &xq, K, &r); return r; }
+#endif
     const int nb = K / 32;
     const __m256i v_m127 = _mm256_set1_epi8(-127);
     const __m256i zero = _mm256_setzero_si256();
@@ -724,6 +737,9 @@ template <int B>
 inline void vec_dot_q8_0_q8_0_vnni_xB(
     const uint8_t *row_src, const BlockQ8_0 * const *xqs, int K, float *out_b) noexcept {
     static_assert(B >= 1 && B <= 4, "B must be 1..4");
+#if DEE_ARCH_ARM64
+    if (DEE_NEON_ENABLED()) { neon::dot_q8_0_q8_0<B>(row_src, xqs, K, out_b); return; }
+#endif
     const int nb = K / 32;
     const __m256i v_m127 = _mm256_set1_epi8(-127);
     const __m256i zero = _mm256_setzero_si256();
@@ -800,6 +816,9 @@ inline void gemm_q8_0_vnni_batch(
 //   Layout per 32 weights (18 bytes): [2B fp16 d][16B nibbles: lo=w[0..15], hi=w[16..31]], val=(q-8)*d
 // ============================================================================
 inline float vec_dot_q4_0_q8_0_vnni(const uint8_t *row_src, const BlockQ8_0 *xq, int K) noexcept {
+#if DEE_ARCH_ARM64
+    if (DEE_NEON_ENABLED()) { float r; neon::dot_q4_0_q8_0<1>(row_src, &xq, K, &r); return r; }
+#endif
     const int nb = K / 32;
     const __m128i mask_0f = _mm_set1_epi8(0x0F);
     const __m256i zero    = _mm256_setzero_si256();
@@ -844,6 +863,9 @@ template <int B>
 inline void vec_dot_q4_0_q8_0_vnni_xB(
     const uint8_t *row_src, const BlockQ8_0 * const *xqs, int K, float *out_b) noexcept {
     static_assert(B >= 1 && B <= 4, "B must be 1..4");
+#if DEE_ARCH_ARM64
+    if (DEE_NEON_ENABLED()) { neon::dot_q4_0_q8_0<B>(row_src, xqs, K, out_b); return; }
+#endif
     const int nb = K / 32;
     const __m128i mask_0f = _mm_set1_epi8(0x0F);
     const __m256i zero    = _mm256_setzero_si256();
@@ -890,6 +912,9 @@ inline void vec_dot_q4_0_q8_0_vnni_xB(
 
 inline void vec_dot_q4_0_q8_0_vnni_x8(
     const uint8_t *row_src, const BlockQ8_0 * const *xqs, int K, float *out8) noexcept {
+#if DEE_ARCH_ARM64
+    if (DEE_NEON_ENABLED()) { neon::dot_q4_0_q8_0_x8(row_src, xqs, K, out8); return; }
+#endif
     const int nb = K / 32;
     const __m128i mask_0f = _mm_set1_epi8(0x0F);
     const __m256i zero    = _mm256_setzero_si256();

@@ -13,12 +13,15 @@
 #include <cstring>
 #include <errno.h>
 #include <fcntl.h>
+#include "platform/os.hpp"
+#if DEE_HAS_IO_URING
 #include <linux/io_uring.h>
+#include <sys/syscall.h>
+#endif
 #include <mutex>
 #include <stdexcept>
 #include <string>
 #include <sys/mman.h>
-#include <sys/syscall.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -79,6 +82,7 @@ public:
     void submit_batch(const std::vector<IoReadReq> &reqs) {
         wait_batch();
         if (reqs.empty()) return;
+#if DEE_HAS_IO_URING
         if (using_io_uring) {
             if (reqs.size() <= sq_entries_) {
                 const unsigned smask = *sq_mask_;
@@ -113,7 +117,10 @@ public:
                 uring_thread_ = std::thread([this, reqs]() { run_uring_batch(reqs); });
                 uring_active_ = true;
             }
-        } else {
+            return;
+        }
+#endif
+        {
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 owned_reqs_ = reqs;
@@ -126,6 +133,7 @@ public:
     }
 
     void wait_batch() {
+#if DEE_HAS_IO_URING
         if (using_io_uring) {
             while (uring_pending_ > 0) {
                 unsigned head = *cq_head_;
@@ -144,13 +152,19 @@ public:
                 if (uring_thread_.joinable()) uring_thread_.join();
                 uring_active_ = false;
             }
-        } else {
-            std::unique_lock<std::mutex> lk(mu_);
-            done_cv_.wait(lk, [this]() { return active_workers_ == 0; });
+            return;
         }
+#endif
+        std::unique_lock<std::mutex> lk(mu_);
+        done_cv_.wait(lk, [this]() { return active_workers_ == 0; });
     }
 
 private:
+#if !DEE_HAS_IO_URING
+    // macOS: no io_uring -> the persistent pread pool below is the I/O engine.
+    bool init_io_uring(unsigned) { return false; }
+    void destroy_io_uring() {}
+#else
     bool init_io_uring(unsigned entries) {
         if (entries < 8) entries = 8;
         struct io_uring_params p{};
@@ -228,6 +242,7 @@ private:
             __atomic_store_n(cq_head_, head, __ATOMIC_RELEASE);
         }
     }
+#endif
 
     void worker_loop() {
         uint64_t seen_gen = 0;
@@ -256,6 +271,7 @@ private:
 
     int fd_ = -1;
     int qd_ = 6;
+#if DEE_HAS_IO_URING
     // io_uring state
     int ring_fd_ = -1;
     void *sq_ptr_ = nullptr, *cq_ptr_ = nullptr;
@@ -268,6 +284,7 @@ private:
     bool uring_active_ = false;
     unsigned sq_entries_ = 0;
     std::size_t uring_pending_ = 0;
+#endif
     // multi-QD pread pool state
     std::vector<std::thread> workers_;
     std::mutex mu_;
@@ -428,10 +445,10 @@ public:
             }
         }
         fsync(wfd);
-        posix_fadvise(wfd, 0, static_cast<off_t>(record_bytes * static_cast<std::size_t>(count)), POSIX_FADV_DONTNEED);
+        platform::drop_page_cache(wfd, 0, static_cast<off_t>(record_bytes * static_cast<std::size_t>(count)));
         close(wfd);
 
-        fd = open(path.c_str(), O_RDONLY | O_DIRECT);
+        fd = ::n100::platform::open_direct_ro(path);
         if (fd < 0) {
             unlink(path.c_str());
             throw std::runtime_error("open O_DIRECT failed on NVMe store file");

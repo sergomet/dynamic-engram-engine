@@ -2,6 +2,7 @@
 
 #include "kernel_gguf_qk.hpp"
 #include "memory_allocator.hpp"
+#include "neon/neon_a2_tile256.hpp"
 #include "ternary_reference.hpp"
 
 #include <algorithm>
@@ -10,7 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <immintrin.h>
+#include "platform/simd.hpp"
 #include <omp.h>
 #include <vector>
 
@@ -83,6 +84,22 @@ struct A24LTile256Activation {
     AlignedBuffer<int32_t> x_bias;  // [n_groups] = 192 * 256 + 3 * x_sum[g]
     AlignedBuffer<uint8_t> luts;    // [n_groups * 1024] bytes
 };
+
+#if DEE_ARCH_ARM64
+template <bool EIGHT_LEVEL>
+inline void a2_gemm_neon_dispatch_(const uint8_t *w_base, int M, int K,
+                                   const A24LTile256Activation *const *acts, int B, float *const *ys, int num_threads) {
+    const uint8_t *luts[8];
+    const float *xs[8];
+    const int32_t *xb[8];
+    for (int b = 0; b < B; ++b) {
+        luts[b] = acts[b]->luts.data();
+        xs[b] = acts[b]->x_scale.data();
+        xb[b] = acts[b]->x_bias.data();
+    }
+    neon::a2_gemm<EIGHT_LEVEL>(w_base, M, K, luts, xs, xb, B, ys, num_threads);
+}
+#endif
 
 inline void prepare_a2_4l_tile256_act(
     const float *x, int K, bool use_fwht, uint64_t fwht_seed, A24LTile256Activation &out,
@@ -311,6 +328,13 @@ inline A24LTile256Matrix pack_a2_4l_tile256_from_gguf(
 // Processes 2 row-blocks (32 rows) together per thread step to reuse each 1.0 KiB group LUT 2x!
 inline void gemv_a2_4l_tile256_raw(
     const uint8_t *w_base, int M, int K, const A24LTile256Activation &act, float *y, int num_threads) {
+#if DEE_ARCH_ARM64
+    if (DEE_NEON_ENABLED()) {
+        const A24LTile256Activation *a = &act;
+        a2_gemm_neon_dispatch_<false>(w_base, M, K, &a, 1, &y, num_threads);
+        return;
+    }
+#endif
     const int n_rb = M / 16;
     const int ng   = K / 256;
     const uint8_t *lut_base = act.luts.data();
@@ -623,6 +647,13 @@ inline void gemv_a2_8l_tile256_one_rb(
 
 inline void gemv_a2_8l_tile256_raw(
     const uint8_t *w_base, int M, int K, const A24LTile256Activation &act, float *y, int num_threads) {
+#if DEE_ARCH_ARM64
+    if (DEE_NEON_ENABLED()) {
+        const A24LTile256Activation *a = &act;
+        a2_gemm_neon_dispatch_<true>(w_base, M, K, &a, 1, &y, num_threads);
+        return;
+    }
+#endif
     const int n_rb = M / 16;
     #pragma omp parallel for schedule(static) num_threads(num_threads) if (num_threads > 1)
     for (int rb = 0; rb < n_rb; ++rb) {
@@ -706,6 +737,9 @@ inline void gemm_a2_4l_tile256_batch_ptrs(
     const uint8_t *w_base, int M, int K,
     const A24LTile256Activation *const *acts, int B, float *const *ys, int num_threads) {
     assert(B >= 1 && B <= 8);
+#if DEE_ARCH_ARM64
+    if (DEE_NEON_ENABLED()) { a2_gemm_neon_dispatch_<false>(w_base, M, K, acts, B, ys, num_threads); return; }
+#endif
     switch (B) {
         case 1: gemv_a2_4l_tile256_raw(w_base, M, K, *acts[0], ys[0], num_threads); break;
         case 2: gemm_a2_4l_tile256_batch_tmpl<2>(w_base, M, K, acts, ys, num_threads); break;
@@ -807,6 +841,9 @@ inline void gemm_a2_8l_tile256_batch_ptrs(
     const uint8_t *w_base, int M, int K,
     const A24LTile256Activation *const *acts, int B, float *const *ys, int num_threads) {
     assert(B >= 1 && B <= 8);
+#if DEE_ARCH_ARM64
+    if (DEE_NEON_ENABLED()) { a2_gemm_neon_dispatch_<true>(w_base, M, K, acts, B, ys, num_threads); return; }
+#endif
     switch (B) {
         case 1: gemv_a2_8l_tile256_raw(w_base, M, K, *acts[0], ys[0], num_threads); break;
         case 2: gemm_a2_8l_tile256_batch_tmpl<2>(w_base, M, K, acts, ys, num_threads); break;

@@ -8,7 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <immintrin.h>
+#include "platform/simd.hpp"
 #include <omp.h>
 #include <vector>
 

@@ -6,11 +6,11 @@
 #include <cstring>
 #include <new>
 #include <type_traits>
-#include <sys/mman.h>
+#include "platform/os.hpp"
 
 namespace n100 {
 
-// Aligned buffer using 2 MiB alignment + MADV_HUGEPAGE (critical when Linux THP=[madvise]).
+// Aligned buffer using 2 MiB alignment + MADV_HUGEPAGE (critical when Linux THP=[madvise]; no-op on macOS).
 template <typename T>
 class AlignedBuffer {
 public:
@@ -31,7 +31,7 @@ public:
             throw std::bad_alloc();
         }
         if (use_hugepage && bytes >= 65536) {
-            madvise(ptr, alloc_bytes, MADV_HUGEPAGE);
+            platform::hint_hugepage(ptr, alloc_bytes);
         }
         std::memset(ptr, 0, alloc_bytes);
         data_ = static_cast<T *>(ptr);

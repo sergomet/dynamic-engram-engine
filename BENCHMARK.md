@@ -71,3 +71,34 @@ Document frequency (`df = 0..8`) across the 5120 pairs: `df=0: 1760 (34.4%)`, `d
 
 ### Why Centering-Only (`V1`) Won
 Subtracting the document mean (`V1`) suppresses the `1004` (`19.6%`) ubiquitous background experts that fire in every chunk, nearly doubling the mean margin (`+0.0219 → +0.0406`), more than doubling the Top-1 hit margin (`+0.0268 → +0.0598`), and eliminating both fragile `+0.0000` ties. Adding IDF (`V3`–`V5`) or Z-score normalization (`V6`) on a small `N=8` intra-domain corpus over-weights rare `df=1` noise experts that do not generalize across English-to-Polish queries or paraphrases. Because `src/user_engram_moe_fp.hpp` already supports optional `bg_mean` subtraction (`V1`), IDF weighting was **not** added.
+
+---
+
+## 4. Apple M4: Kernel Parity & Micro-benchmarks
+
+**Experimental arm64 port** (see [README: Apple Silicon](README.md#apple-silicon-m4--experimental-port)). Host: **Apple M4** (4P + 6E cores, 16 GB unified LPDDR5X), macOS, Apple Clang `-O3 -mcpu=apple-m4 -ffp-contract=off`. Produced by `./build/kernel_parity_test --bench` (**1 thread**, median of repeated runs, weights hot in L2/SLC, i.e. compute-bound, not DRAM-bound).
+
+- **`simde`** = the original AVX2/AVX-VNNI kernel translated to NEON by SIMDe (the numerical oracle).
+- **`neon`** = the native NEON/SDOT kernel in `src/neon/`.
+- **Every row is bit-exact** (`memcmp` of all outputs) between the two paths; `ctest` re-checks 126 kernel configurations (1 and 4 OpenMP threads) on every build.
+
+| Kernel (shape, batch) | `simde` | `neon` | Speed-up |
+|---|---:|---:|---:|
+| A2-4L expert gate/up `512×2048`, `B=1` | 0.021 ms | 0.015 ms | 1.35× |
+| A2-8L expert down `2048×512`, `B=1` | 0.023 ms | 0.014 ms | 1.62× |
+| A2-8L expert gate/up `512×2048`, `B=4` | 0.094 ms | 0.038 ms | 2.45× |
+| A2-8L dense `2048×4096`, `B=4` | 0.765 ms | 0.324 ms | 2.36× |
+| Q8_0 × Q8_0 `2048×4096`, `B=1` | 0.614 ms | 0.166 ms | 3.69× |
+| Q8_0 × Q8_0 `2048×4096`, `B=4` | 2.250 ms | 0.518 ms | 4.35× |
+| Q4_0 × Q8_0 `2048×4096`, `B=1` | 0.522 ms | 0.197 ms | 2.65× |
+| Q4_0 × Q8_0 `2048×4096`, `x8` | 3.142 ms | 1.145 ms | 2.74× |
+| Q6_K × Q8_K `2048×2048`, `B=1` | 0.298 ms | 0.110 ms | 2.72× |
+| `lm_head` 1-bit sieve `32768×2048`, `B=1` | 0.622 ms | 0.345 ms | 1.80× |
+| `lm_head` 1-bit sieve `32768×2048`, `B=4` | 2.903 ms | 0.955 ms | 3.04× |
+
+**Findings and caveats**
+
+- SIMDe's `_mm256_sign_epi8` is a branchy scalar loop on arm64 (~76 ns/op vs ~3 ns for other intrinsics in a micro-benchmark); before the fix the SIMDe Q8_0 × Q8_0 path was **~100–150× slower** than native NEON. `src/platform/simd.hpp` now replaces it with an exact NEON implementation (the table above uses the fixed oracle).
+- Bit-exactness against the **N100 build** additionally requires `-ffp-contract=off` on Clang (GCC in ISO mode never fuses `a*b+c`); the CMake files set it for every target.
+- Full-model decode (`tok/s`, `phys_footprint`, thermals) on M4 has **not been measured yet**; these are single-thread kernel timings only.
+- Reproduce the full-model oracle comparison on real weights with the same binary: `DEE_FORCE_SIMDE=1 ./ui/chat_dynamic.sh ...` (AVX2 kernels via SIMDe) vs the default (native NEON), with `--temp 0`.
