@@ -86,6 +86,43 @@ static inline simde__m256i dee_mm256_sign_epi8_(simde__m256i a, simde__m256i b) 
 #  undef _mm256_sign_epi8
 #  define _mm256_sign_epi8(a, b) dee_mm256_sign_epi8_(a, b)
 
+// SIMDe converts FP16 <-> FP32 element by element. Both directions are exact
+// IEEE conversions, so native FCVTL/FCVTN are drop-in replacements. The
+// project only ever requests round-to-nearest-even (imm8 0 ==
+// _MM_FROUND_TO_NEAREST_INT), which is also the default FPCR mode used by
+// vcvt_f16_f32; any other mode falls back to SIMDe.
+static inline simde__m128 dee_mm_cvtph_ps_(simde__m128i a) noexcept {
+    const uint16x4_t h = vget_low_u16(simde__m128i_to_neon_u16(a));
+    return simde__m128_from_neon_f32(vcvt_f32_f16(vreinterpret_f16_u16(h)));
+}
+static inline simde__m256 dee_mm256_cvtph_ps_(simde__m128i a) noexcept {
+    const float16x8_t h = vreinterpretq_f16_u16(simde__m128i_to_neon_u16(a));
+    simde__m256_private r_;
+    r_.m128[0] = simde__m128_from_neon_f32(vcvt_f32_f16(vget_low_f16(h)));
+    r_.m128[1] = simde__m128_from_neon_f32(vcvt_high_f32_f16(h));
+    return simde__m256_from_private(r_);
+}
+static inline simde__m128i dee_mm256_cvtps_ph_(simde__m256 a, int imm8) noexcept {
+    if ((imm8 & 0x3) != 0) return simde_mm256_cvtps_ph(a, imm8);
+    simde__m256_private a_ = simde__m256_to_private(a);
+    const float16x8_t h = vcvt_high_f16_f32(vcvt_f16_f32(simde__m128_to_neon_f32(a_.m128[0])),
+                                            simde__m128_to_neon_f32(a_.m128[1]));
+    return simde__m128i_from_neon_u16(vreinterpretq_u16_f16(h));
+}
+static inline simde__m128i dee_mm_cvtps_ph_(simde__m128 a, int imm8) noexcept {
+    if ((imm8 & 0x3) != 0) return simde_mm_cvtps_ph(a, imm8);
+    const float16x4_t h = vcvt_f16_f32(simde__m128_to_neon_f32(a));
+    return simde__m128i_from_neon_u16(vcombine_u16(vreinterpret_u16_f16(h), vdup_n_u16(0)));
+}
+#  undef _mm_cvtph_ps
+#  define _mm_cvtph_ps(a) dee_mm_cvtph_ps_(a)
+#  undef _mm256_cvtph_ps
+#  define _mm256_cvtph_ps(a) dee_mm256_cvtph_ps_(a)
+#  undef _mm256_cvtps_ph
+#  define _mm256_cvtps_ph(a, imm8) dee_mm256_cvtps_ph_(a, imm8)
+#  undef _mm_cvtps_ph
+#  define _mm_cvtps_ph(a, imm8) dee_mm_cvtps_ph_(a, imm8)
+
 namespace n100::simd {
 // Runtime switch between native NEON kernels (default) and the SIMDe
 // translation of the original AVX2 kernels.  The SIMDe path is the numerical

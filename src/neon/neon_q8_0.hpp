@@ -220,6 +220,154 @@ inline float dot_q8_0_f32(const uint8_t *row, const float *x, int K) noexcept {
     return hsum8_(al, ah);
 }
 
+// ---- Q4_0 rows pre-unpacked to 32 x u8 (HC prefill) ------------------------
+// Mirrors q4_dot_unpacked_vnni_xB: q bytes 0..15 = w[0..15], 16..31 = w[16..31]
+// (values 0..15), per-block float scale wd[], 2-block unroll, scalar bias.
+template <int B, typename BlockQ8_0T>
+inline void dot_q4_unpacked_q8_0(const float *wd, const uint8_t *q_unp, const BlockQ8_0T *const *xptrs,
+                                 int nb, float *out) noexcept {
+    const int32x4_t z = vdupq_n_s32(0);
+    float32x4_t a0l[B], a0h[B], a1l[B], a1h[B];
+    float bias[B];
+    for (int j = 0; j < B; ++j) { a0l[j] = a0h[j] = a1l[j] = a1h[j] = vdupq_n_f32(0.0f); bias[j] = 0.0f; }
+    int blk = 0;
+    for (; blk + 1 < nb; blk += 2) {
+        const float wd0 = wd[blk], wd1 = wd[blk + 1];
+        const uint8_t *q0 = q_unp + static_cast<std::size_t>(blk) * 32U;
+        const int8x16_t q0l = vreinterpretq_s8_u8(vld1q_u8(q0)), q0h = vreinterpretq_s8_u8(vld1q_u8(q0 + 16));
+        const int8x16_t q1l = vreinterpretq_s8_u8(vld1q_u8(q0 + 32)), q1h = vreinterpretq_s8_u8(vld1q_u8(q0 + 48));
+        for (int j = 0; j < B; ++j) {
+            const BlockQ8_0T *xj = xptrs[j] + blk;
+            const float32x4_t s0 = vdupq_n_f32(wd0 * xj[0].d);
+            const float32x4_t s1 = vdupq_n_f32(wd1 * xj[1].d);
+            a0l[j] = vfmaq_f32(a0l[j], s0, vcvtq_f32_s32(vdotq_s32(z, q0l, vld1q_s8(xj[0].qs))));
+            a0h[j] = vfmaq_f32(a0h[j], s0, vcvtq_f32_s32(vdotq_s32(z, q0h, vld1q_s8(xj[0].qs + 16))));
+            a1l[j] = vfmaq_f32(a1l[j], s1, vcvtq_f32_s32(vdotq_s32(z, q1l, vld1q_s8(xj[1].qs))));
+            a1h[j] = vfmaq_f32(a1h[j], s1, vcvtq_f32_s32(vdotq_s32(z, q1h, vld1q_s8(xj[1].qs + 16))));
+            bias[j] += wd0 * xj[0].bias_q4 + wd1 * xj[1].bias_q4;
+        }
+    }
+    if (blk < nb) {
+        const float wd0 = wd[blk];
+        const uint8_t *q0 = q_unp + static_cast<std::size_t>(blk) * 32U;
+        const int8x16_t q0l = vreinterpretq_s8_u8(vld1q_u8(q0)), q0h = vreinterpretq_s8_u8(vld1q_u8(q0 + 16));
+        for (int j = 0; j < B; ++j) {
+            const BlockQ8_0T *xj = xptrs[j] + blk;
+            const float32x4_t s0 = vdupq_n_f32(wd0 * xj[0].d);
+            a0l[j] = vfmaq_f32(a0l[j], s0, vcvtq_f32_s32(vdotq_s32(z, q0l, vld1q_s8(xj[0].qs))));
+            a0h[j] = vfmaq_f32(a0h[j], s0, vcvtq_f32_s32(vdotq_s32(z, q0h, vld1q_s8(xj[0].qs + 16))));
+            bias[j] += wd0 * xj[0].bias_q4;
+        }
+    }
+    for (int j = 0; j < B; ++j) out[j] = hsum8_(vaddq_f32(a0l[j], a1l[j]), vaddq_f32(a0h[j], a1h[j])) + bias[j];
+}
+
+// ---- QSA attention scores (D = 256, 8 GQA heads share one INT8 K row) -------
+// The AVX-VNNI kernel computes dpbusd(q_s8 + 128, k) - 128 * sum(k), which is
+// exactly sum(q_s8 * k): SDOT gives the identical int32 directly.
+// |sum| <= 256 * 127 * 128, no overflow. q_s8 = q_u8 ^ 0x80.
+inline void qsa_q_u8_to_s8(const uint8_t *q_u8, int8_t *q_s8, int n) noexcept {
+    const uint8x16_t m80 = vdupq_n_u8(0x80);
+    for (int i = 0; i < n; i += 16) vst1q_s8(q_s8 + i, vreinterpretq_s8_u8(veorq_u8(vld1q_u8(q_u8 + i), m80)));
+}
+
+inline void qsa_dot8_s8_d256(const int8_t *q_s8_8h, const int8_t *kp, int32_t out[8]) noexcept {
+    int8x16_t k[16];
+    for (int c = 0; c < 16; ++c) k[c] = vld1q_s8(kp + 16 * c);
+    for (int g = 0; g < 8; ++g) {
+        const int8_t *q = q_s8_8h + g * 256;
+        int32x4_t a0 = vdupq_n_s32(0), a1 = a0, a2 = a0, a3 = a0;
+        for (int c = 0; c < 16; c += 4) {
+            a0 = vdotq_s32(a0, vld1q_s8(q + 16 * c),      k[c]);
+            a1 = vdotq_s32(a1, vld1q_s8(q + 16 * c + 16), k[c + 1]);
+            a2 = vdotq_s32(a2, vld1q_s8(q + 16 * c + 32), k[c + 2]);
+            a3 = vdotq_s32(a3, vld1q_s8(q + 16 * c + 48), k[c + 3]);
+        }
+        out[g] = vaddvq_s32(vaddq_s32(vaddq_s32(a0, a1), vaddq_s32(a2, a3)));
+    }
+}
+
+// ---- Gated DeltaNet FP16-state recurrence (one head, decode) ---------------
+// Same ops in the same order as qwen4_dn_head_recurrence_f16's AVX2 loop,
+// 8 lanes as lo/hi halves; f32->f16 uses the default round-to-nearest-even
+// (== _MM_FROUND_TO_NEAREST_INT).
+inline void dn_head_recurrence_f16(uint16_t *S, const float *qh, const float *kh, const float *vh_p,
+                                   float decay, float beta, float *oh, int hd) noexcept {
+    const float32x4_t vdec = vdupq_n_f32(decay);
+    alignas(16) float sr_f[256];
+    for (int r = 0; r < hd; ++r) {
+        uint16_t *Sr = S + static_cast<std::size_t>(r) * static_cast<std::size_t>(hd);
+        float32x4_t ml = vdupq_n_f32(0.0f), mh = vdupq_n_f32(0.0f);
+        for (int c = 0; c < hd; c += 8) {
+            const float16x8_t h = vreinterpretq_f16_u16(vld1q_u16(Sr + c));
+            const float32x4_t sl = vmulq_f32(vcvt_f32_f16(vget_low_f16(h)), vdec);
+            const float32x4_t sh = vmulq_f32(vcvt_high_f32_f16(h), vdec);
+            vst1q_f32(sr_f + c, sl);
+            vst1q_f32(sr_f + c + 4, sh);
+            ml = vfmaq_f32(ml, sl, vld1q_f32(kh + c));
+            mh = vfmaq_f32(mh, sh, vld1q_f32(kh + c + 4));
+        }
+        const float delta = beta * (vh_p[r] - hsum8_(ml, mh));
+        const float32x4_t vdel = vdupq_n_f32(delta);
+        float32x4_t ol = vdupq_n_f32(0.0f), oh4 = vdupq_n_f32(0.0f);
+        for (int c = 0; c < hd; c += 8) {
+            const float32x4_t sl = vfmaq_f32(vld1q_f32(sr_f + c), vdel, vld1q_f32(kh + c));
+            const float32x4_t sh = vfmaq_f32(vld1q_f32(sr_f + c + 4), vdel, vld1q_f32(kh + c + 4));
+            vst1q_u16(Sr + c, vreinterpretq_u16_f16(vcvt_high_f16_f32(vcvt_f16_f32(sl), sh)));
+            ol = vfmaq_f32(ol, sl, vld1q_f32(qh + c));
+            oh4 = vfmaq_f32(oh4, sh, vld1q_f32(qh + c + 4));
+        }
+        oh[r] = hsum8_(ol, oh4);
+    }
+}
+
+// Batched variant (qwen4_dn_head_recurrence_f16_batch): same op order per token.
+inline void dn_head_recurrence_f16_batch(uint16_t *S, int B, const float * const *qh_b, const float * const *kh_b,
+                                         const float * const *vh_b, const float *decay, const float *beta,
+                                         float * const *oh_b, uint16_t * const *S_snaps, int hd) noexcept {
+    alignas(16) float sr_f[256];
+    for (int r = 0; r < hd; ++r) {
+        uint16_t *Sr = S + static_cast<std::size_t>(r) * static_cast<std::size_t>(hd);
+        for (int c = 0; c < hd; c += 8) {
+            const float16x8_t h = vreinterpretq_f16_u16(vld1q_u16(Sr + c));
+            vst1q_f32(sr_f + c, vcvt_f32_f16(vget_low_f16(h)));
+            vst1q_f32(sr_f + c + 4, vcvt_high_f32_f16(h));
+        }
+        for (int b = 0; b < B; ++b) {
+            const float32x4_t vdec = vdupq_n_f32(decay[b]);
+            const float *kh = kh_b[b];
+            const float *qh = qh_b[b];
+            float32x4_t ml = vdupq_n_f32(0.0f), mh = vdupq_n_f32(0.0f);
+            for (int c = 0; c < hd; c += 8) {
+                const float32x4_t sl = vmulq_f32(vld1q_f32(sr_f + c), vdec);
+                const float32x4_t sh = vmulq_f32(vld1q_f32(sr_f + c + 4), vdec);
+                vst1q_f32(sr_f + c, sl);
+                vst1q_f32(sr_f + c + 4, sh);
+                ml = vfmaq_f32(ml, sl, vld1q_f32(kh + c));
+                mh = vfmaq_f32(mh, sh, vld1q_f32(kh + c + 4));
+            }
+            const float delta = beta[b] * (vh_b[b][r] - hsum8_(ml, mh));
+            const float32x4_t vdel = vdupq_n_f32(delta);
+            float32x4_t ol = vdupq_n_f32(0.0f), oh4 = vdupq_n_f32(0.0f);
+            uint16_t *Sr_snap = S_snaps[b] ? (S_snaps[b] + static_cast<std::size_t>(r) * static_cast<std::size_t>(hd)) : nullptr;
+            for (int c = 0; c < hd; c += 8) {
+                const float32x4_t sl = vfmaq_f32(vld1q_f32(sr_f + c), vdel, vld1q_f32(kh + c));
+                const float32x4_t sh = vfmaq_f32(vld1q_f32(sr_f + c + 4), vdel, vld1q_f32(kh + c + 4));
+                vst1q_f32(sr_f + c, sl);
+                vst1q_f32(sr_f + c + 4, sh);
+                if (Sr_snap) vst1q_u16(Sr_snap + c, vreinterpretq_u16_f16(vcvt_high_f16_f32(vcvt_f16_f32(sl), sh)));
+                ol = vfmaq_f32(ol, sl, vld1q_f32(qh + c));
+                oh4 = vfmaq_f32(oh4, sh, vld1q_f32(qh + c + 4));
+            }
+            oh_b[b][r] = hsum8_(ol, oh4);
+        }
+        for (int c = 0; c < hd; c += 8) {
+            const float32x4_t sl = vld1q_f32(sr_f + c), sh = vld1q_f32(sr_f + c + 4);
+            vst1q_u16(Sr + c, vreinterpretq_u16_f16(vcvt_high_f16_f32(vcvt_f16_f32(sl), sh)));
+        }
+    }
+}
+
 // ---- Q6_K weights x Q8_K activations -------------------------------------
 // Integer-exact with vec_dot_q6_k_q8_k_vnni: per 16-element sub-block the
 // unsigned 6-bit codes (q6 + 32 in 0..63, so they fit s8) are dotted with the

@@ -80,7 +80,7 @@ Subtracting the document mean (`V1`) suppresses the `1004` (`19.6%`) ubiquitous 
 
 - **`simde`** = the original AVX2/AVX-VNNI kernel translated to NEON by SIMDe (the numerical oracle).
 - **`neon`** = the native NEON/SDOT kernel in `src/neon/`.
-- **Every row is bit-exact** (`memcmp` of all outputs) between the two paths; `ctest` re-checks 126 kernel configurations (1 and 4 OpenMP threads) on every build.
+- **Every row is bit-exact** (`memcmp` of all outputs) between the two paths; `ctest` re-checks 145 kernel configurations (1 and 4 OpenMP threads) on every build.
 
 | Kernel (shape, batch) | `simde` | `neon` | Speed-up |
 |---|---:|---:|---:|
@@ -95,10 +95,16 @@ Subtracting the document mean (`V1`) suppresses the `1004` (`19.6%`) ubiquitous 
 | Q6_K × Q8_K `2048×2048`, `B=1` | 0.298 ms | 0.110 ms | 2.72× |
 | `lm_head` 1-bit sieve `32768×2048`, `B=1` | 0.622 ms | 0.345 ms | 1.80× |
 | `lm_head` 1-bit sieve `32768×2048`, `B=4` | 2.903 ms | 0.955 ms | 3.04× |
+| QSA flash attention, 8 GQA heads, dense `n_att=1500` | 0.442 ms | 0.179 ms | 2.47× |
+| QSA flash attention, causal batch `B_q=8` | 1.542 ms | 0.734 ms | 2.10× |
+| HC mix Q4_0 prefill `B=6` | 1.524 ms | 0.602 ms | 2.53× |
+| Gated DeltaNet FP16-state recurrence, 32 heads × 4 steps | 1.513 ms | 0.374 ms | 4.04× |
 
 **Findings and caveats**
 
 - SIMDe's `_mm256_sign_epi8` is a branchy scalar loop on arm64 (~76 ns/op vs ~3 ns for other intrinsics in a micro-benchmark); before the fix the SIMDe Q8_0 × Q8_0 path was **~100–150× slower** than native NEON. `src/platform/simd.hpp` now replaces it with an exact NEON implementation (the table above uses the fixed oracle).
+- SIMDe also converts FP16 ↔ FP32 element by element (`_mm256_cvtph_ps` / `_mm256_cvtps_ph`); these exact IEEE conversions are now native `FCVTL`/`FCVTN` in `src/platform/simd.hpp`, which made e.g. the SIMDe DeltaNet path itself ~3.9× faster (1.513 → 0.387 ms) and speeds up every kernel still running through SIMDe. The table rows above were measured before this change (oracle timings are now lower; native timings unchanged). With native conversions the float-only DeltaNet loop is translated almost 1:1, so NEON and SIMDe now run at parity there (decode 0.377 vs 0.340 ms; batched MTP-verify recurrence B=1/5/8: 0.18/0.66/0.98 ms on both paths); the native versions are kept as the bit-exact reference.
+- Dense Q8_0 × f32 GEMV (`gemv_ggml_avx2` type 8, 413 of 911 model tensors) is native and bit-exact but only ~1.05× faster: the 8-lane FMA chain that bit-exactness requires is latency-bound on both paths.
 - Bit-exactness against the **N100 build** additionally requires `-ffp-contract=off` on Clang (GCC in ISO mode never fuses `a*b+c`); the CMake files set it for every target.
 - Full-model decode (`tok/s`, `phys_footprint`, thermals) on M4 has **not been measured yet**; these are single-thread kernel timings only.
 - Reproduce the full-model oracle comparison on real weights with the same binary: `DEE_FORCE_SIMDE=1 ./ui/chat_dynamic.sh ...` (AVX2 kernels via SIMDe) vs the default (native NEON), with `--temp 0`.

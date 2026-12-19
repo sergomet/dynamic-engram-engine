@@ -14,6 +14,7 @@
 #include "kernel_a2_4l_tile256.hpp"
 #include "kernel_gguf_qk.hpp"
 #include "lm_head_1bit_sieve.hpp"
+#include "qwen4_kernels.hpp"
 #include "platform/simd.hpp"
 
 #include <algorithm>
@@ -126,9 +127,6 @@ void test_a2(int threads) {
             const std::vector<float> x = randn(static_cast<std::size_t>(s.K));
             prepare_a2_4l_tile256_act(x.data(), s.K, true, 77, acts[static_cast<std::size_t>(b)]);
         }
-        std::vector<float> out(static_cast<std::size_t>(s.M) * 8);
-        float *ys[8];
-        for (int b = 0; b < 8; ++b) ys[b] = out.data() + static_cast<std::size_t>(b) * s.M;
         const A24LTile256Activation *ap[8];
         for (int b = 0; b < 8; ++b) ap[b] = &acts[static_cast<std::size_t>(b)];
 
@@ -276,6 +274,137 @@ void test_lm_sieve(int threads) {
     }
 }
 
+// --------------------------------------------------------------------------
+// Qwen4 QSA flash attention (INT8 KV, 8 GQA heads, D=256) and HC Q4_0 prefill.
+void test_qwen4(int threads) {
+    std::printf("[Qwen4 QSA flash attention + HC Q4_0 prefill]\n");
+    const int D = 256, n_kv_h = 2, max_seq = 1536;
+    std::vector<int8_t> kc(static_cast<std::size_t>(max_seq) * n_kv_h * D), vc(kc.size());
+    std::vector<uint16_t> ks(static_cast<std::size_t>(max_seq) * n_kv_h), vs(ks.size());
+    for (int t = 0; t < max_seq * n_kv_h; ++t) {
+        const std::vector<float> k = randn(D), v = randn(D);
+        q4_quantize_kv_head_i8(k.data(), kc.data() + static_cast<std::size_t>(t) * D, &ks[static_cast<std::size_t>(t)], D);
+        q4_quantize_kv_head_i8(v.data(), vc.data() + static_cast<std::size_t>(t) * D, &vs[static_cast<std::size_t>(t)], D);
+    }
+    const float scale = 1.0f / 16.0f;
+    std::vector<std::vector<float>> q(8), g(8);
+    for (int b = 0; b < 8; ++b) { q[b] = randn(8 * D, 2.0f); g[b] = randn(8 * D); }
+
+    for (int n_att : {37, 512, 1500}) {
+        std::vector<float> o(8 * D);
+        char nm[96];
+        std::snprintf(nm, sizeof(nm), "QSA flash dense n_att=%d", n_att);
+        check(nm, o, [&] { qwen4_qsa_flash_vnni_gqa8(q[0].data(), g[0].data(), kc.data(), ks.data(), vc.data(), vs.data(),
+                                                     1, n_kv_h, D, scale, nullptr, n_att, o.data()); });
+    }
+    {
+        std::vector<int> sel;
+        for (int t = 3; t < max_seq; t += 7) sel.push_back(t);
+        std::vector<float> o(8 * D);
+        check("QSA flash sparse 219 positions", o, [&] {
+            qwen4_qsa_flash_vnni_gqa8(q[1].data(), nullptr, kc.data(), ks.data(), vc.data(), vs.data(), 0, n_kv_h, D, scale,
+                                      sel.data(), static_cast<int>(sel.size()), o.data()); });
+    }
+    for (int Bq : {1, 3, 8}) {
+        std::vector<float> o(static_cast<std::size_t>(Bq) * 8 * D);
+        const float *qp[8], *gp[8];
+        float *op[8];
+        for (int b = 0; b < Bq; ++b) { qp[b] = q[b].data(); gp[b] = g[b].data(); op[b] = o.data() + static_cast<std::size_t>(b) * 8 * D; }
+        char nm[96];
+        std::snprintf(nm, sizeof(nm), "QSA flash causal batch B_q=%d pos=700", Bq);
+        check(nm, o, [&] { qwen4_qsa_flash_vnni_gqa8_causal_batch(qp, gp, Bq, 700, kc.data(), ks.data(), vc.data(), vs.data(),
+                                                                  1, n_kv_h, scale, op); });
+    }
+
+    // Gated DeltaNet recurrence: 32 heads x [128 x 128] FP16 state, 4 decode steps.
+    {
+        const int H = 32, hd = 128;
+        std::vector<uint16_t> S0(static_cast<std::size_t>(H) * hd * hd);
+        {
+            const std::vector<float> s0 = randn(S0.size(), 0.05f);
+            for (std::size_t i = 0; i < S0.size(); ++i) S0[i] = gguf_f32_to_f16(s0[i]);
+        }
+        std::vector<uint16_t> S;
+        std::vector<std::vector<float>> qv(4), kv(4), vv(4);
+        for (int t = 0; t < 4; ++t) { qv[t] = randn(hd, 0.1f); kv[t] = randn(hd, 0.09f); vv[t] = randn(static_cast<std::size_t>(H) * hd); }
+        // Output = 4 steps of o[H*hd] followed by the final state viewed as floats.
+        std::vector<float> o(static_cast<std::size_t>(4) * H * hd + S0.size() / 2);
+        check("Gated DeltaNet f16 recurrence 32h x 4 steps", o, [&] {
+            S = S0;
+            for (int t = 0; t < 4; ++t)
+                for (int h = 0; h < H; ++h)
+                    qwen4_dn_head_recurrence_f16(S.data() + static_cast<std::size_t>(h) * hd * hd, qv[t].data(), kv[t].data(),
+                                                 vv[t].data() + static_cast<std::size_t>(h) * hd, 0.97f, 0.6f,
+                                                 o.data() + (static_cast<std::size_t>(t) * H + h) * hd, hd);
+            std::memcpy(o.data() + static_cast<std::size_t>(4) * H * hd, S.data(), S.size() * sizeof(uint16_t));
+        }, /*outputs_are_floats=*/false);
+    }
+
+    // Batched DeltaNet (MTP/speculative verify): B tokens per head, snapshots for b < 7.
+    {
+        const int H = 32, hd = 128;
+        const std::size_t hs = static_cast<std::size_t>(hd) * hd;
+        std::vector<uint16_t> S0(static_cast<std::size_t>(H) * hs);
+        {
+            const std::vector<float> s0 = randn(S0.size(), 0.05f);
+            for (std::size_t i = 0; i < S0.size(); ++i) S0[i] = gguf_f32_to_f16(s0[i]);
+        }
+        for (int B : {1, 5, 8}) {
+            const std::vector<float> qkv = randn(static_cast<std::size_t>(B) * 3 * hd, 0.1f);
+            const std::vector<float> vv = randn(static_cast<std::size_t>(B) * H * hd);
+            const std::vector<float> dec = randn(static_cast<std::size_t>(B) * H, 0.02f);
+            const int n_snap = B < 7 ? B : 7;
+            // Output = o[B][H][hd], then final state, then snapshots, all viewed as floats.
+            std::vector<float> o(static_cast<std::size_t>(B) * H * hd + (S0.size() + static_cast<std::size_t>(n_snap) * S0.size()) / 2);
+            std::vector<uint16_t> S, snaps(static_cast<std::size_t>(n_snap) * S0.size());
+            char nm[96];
+            std::snprintf(nm, sizeof(nm), "Gated DeltaNet f16 batch B=%d (%d snaps)", B, n_snap);
+            check(nm, o, [&] {
+                S = S0;
+                for (int h = 0; h < H; ++h) {
+                    const float *qh[8], *kh[8], *vh[8];
+                    float *oh[8], d[8], be[8];
+                    uint16_t *sn[8];
+                    for (int b = 0; b < B; ++b) {
+                        qh[b] = qkv.data() + static_cast<std::size_t>(b) * 3 * hd;
+                        kh[b] = qh[b] + hd;
+                        vh[b] = vv.data() + (static_cast<std::size_t>(b) * H + h) * hd;
+                        oh[b] = o.data() + (static_cast<std::size_t>(b) * H + h) * hd;
+                        d[b] = 0.97f + dec[static_cast<std::size_t>(b) * H + h];
+                        be[b] = 0.4f + 0.05f * static_cast<float>(b);
+                        sn[b] = b < n_snap ? snaps.data() + static_cast<std::size_t>(b) * S0.size() + static_cast<std::size_t>(h) * hs : nullptr;
+                    }
+                    qwen4_dn_head_recurrence_f16_batch(S.data() + static_cast<std::size_t>(h) * hs, B, qh, kh, vh, d, be, oh, sn, hd);
+                }
+                float *tail = o.data() + static_cast<std::size_t>(B) * H * hd;
+                std::memcpy(tail, S.data(), S.size() * sizeof(uint16_t));
+                std::memcpy(reinterpret_cast<uint16_t *>(tail) + S.size(), snaps.data(), snaps.size() * sizeof(uint16_t));
+            }, /*outputs_are_floats=*/false);
+        }
+    }
+
+    // HC prefill: hc = 4, n_embd = 2048, hc_lr = 256 (Q4_0 weights).
+    const int hc = 4, n_embd = 2048, hc_lr = 256, hc_dim = hc * n_embd;
+    std::vector<uint8_t> w_dn(static_cast<std::size_t>(hc_lr + hc) * (hc_dim / 32) * Q4_0_BLOCK_BYTES);
+    std::vector<uint8_t> w_up(static_cast<std::size_t>(hc_dim) * (hc_lr / 32) * Q4_0_BLOCK_BYTES);
+    {
+        const std::vector<float> a = randn(static_cast<std::size_t>(hc_lr + hc) * hc_dim, 0.02f);
+        const std::vector<float> c = randn(static_cast<std::size_t>(hc_dim) * hc_lr, 0.05f);
+        convert_ggml_mat_to_q4_0(reinterpret_cast<const uint8_t *>(a.data()), 0, hc_lr + hc, hc_dim, w_dn.data(), threads);
+        convert_ggml_mat_to_q4_0(reinterpret_cast<const uint8_t *>(c.data()), 0, hc_dim, hc_lr, w_up.data(), threads);
+    }
+    const std::vector<float> w_norm = randn(static_cast<std::size_t>(hc_dim), 0.1f);
+    for (int B : {1, 6}) {
+        const std::vector<float> res = randn(static_cast<std::size_t>(B) * hc_dim);
+        std::vector<float> o(static_cast<std::size_t>(B) * (n_embd + hc));
+        char nm[96];
+        std::snprintf(nm, sizeof(nm), "HC mix Q4_0 prefill B=%d", B);
+        check(nm, o, [&] { qwen4_hc_mix_q4_0_prefill(res.data(), B, w_norm.data(), w_dn.data(), nullptr, w_up.data(),
+                                                     n_embd, hc, hc_lr, 1e-6f, o.data(), o.data() + static_cast<std::size_t>(B) * n_embd,
+                                                     threads); });
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -292,6 +421,7 @@ int main(int argc, char **argv) {
     test_q6_k(threads);
     test_ggml_float(threads);
     test_lm_sieve(threads);
+    test_qwen4(threads);
     if (!g_bench) {
         std::printf("--- multi-threaded (OpenMP, 4 threads) ---\n");
         test_a2(4);
