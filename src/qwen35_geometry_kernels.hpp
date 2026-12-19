@@ -13,7 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <immintrin.h>
+#include "platform/simd.hpp"
 #include <limits>
 #include <omp.h>
 #include <vector>

@@ -16,7 +16,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
-#include <immintrin.h>
+#include "platform/simd.hpp"
 #include <memory>
 #include <stdexcept>
 #include <unistd.h>
@@ -148,7 +148,7 @@ public:
             }
         }
 
-        direct_fd = ::open(engram_gguf_path.c_str(), O_RDONLY | O_DIRECT);
+        direct_fd = ::n100::platform::open_direct_ro(engram_gguf_path);
         if (direct_fd < 0) direct_fd = ::open(engram_gguf_path.c_str(), O_RDONLY);
         if (direct_fd < 0) throw std::runtime_error("Cannot open Engram GGUF: " + engram_gguf_path);
 
@@ -414,6 +414,81 @@ inline __m256 q4_silu_avx2(__m256 x) noexcept {
     return _mm256_mul_ps(x, q4_sigmoid_avx2(x));
 }
 
+// Gated DeltaNet recurrence for one value head with an FP16 state S[hd x hd]
+// (single-token decode). Per row r:
+//   s = decay * S[r];  delta = beta * (v[r] - dot(s, k));
+//   S[r] = f16(s + delta * k);  o[r] = dot(S[r] (fp32), q)
+inline void qwen4_dn_head_recurrence_f16(
+    uint16_t *S, const float *qh, const float *kh, const float *vh_p,
+    float decay, float beta, float *oh, int hd) noexcept {
+#if DEE_ARCH_ARM64
+    if (DEE_NEON_ENABLED()) { neon::dn_head_recurrence_f16(S, qh, kh, vh_p, decay, beta, oh, hd); return; }
+#endif
+    const __m256 vdec = _mm256_set1_ps(decay);
+    alignas(32) float sr_f[256];
+    for (int r = 0; r < hd; ++r) {
+        uint16_t *Sr = S + static_cast<std::size_t>(r) * static_cast<std::size_t>(hd);
+        __m256 mkv = _mm256_setzero_ps();
+        for (int c = 0; c < hd; c += 8) {
+            const __m256 sv = _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(Sr + c))), vdec);
+            _mm256_store_ps(sr_f + c, sv);
+            mkv = _mm256_fmadd_ps(sv, _mm256_loadu_ps(kh + c), mkv);
+        }
+        const float delta = beta * (vh_p[r] - hsum256_ps_qk(mkv));
+        const __m256 vdel = _mm256_set1_ps(delta);
+        __m256 mo = _mm256_setzero_ps();
+        for (int c = 0; c < hd; c += 8) {
+            const __m256 sv = _mm256_fmadd_ps(vdel, _mm256_loadu_ps(kh + c), _mm256_load_ps(sr_f + c));
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(Sr + c), _mm256_cvtps_ph(sv, _MM_FROUND_TO_NEAREST_INT));
+            mo = _mm256_fmadd_ps(sv, _mm256_loadu_ps(qh + c), mo);
+        }
+        oh[r] = hsum256_ps_qk(mo);
+    }
+}
+
+// Batched (multi-token) variant used by speculative/MTP verification: one head's
+// FP16 state row is decoded once and stepped through B tokens in order. Token b
+// optionally snapshots its post-update row into S_snaps[b] (nullptr = skip).
+inline void qwen4_dn_head_recurrence_f16_batch(
+    uint16_t *S, int B, const float * const *qh_b, const float * const *kh_b, const float * const *vh_b,
+    const float *decay, const float *beta, float * const *oh_b, uint16_t * const *S_snaps, int hd) noexcept {
+#if DEE_ARCH_ARM64
+    if (DEE_NEON_ENABLED()) { neon::dn_head_recurrence_f16_batch(S, B, qh_b, kh_b, vh_b, decay, beta, oh_b, S_snaps, hd); return; }
+#endif
+    alignas(32) float sr_f[256];
+    for (int r = 0; r < hd; ++r) {
+        uint16_t *Sr = S + static_cast<std::size_t>(r) * static_cast<std::size_t>(hd);
+        for (int c = 0; c < hd; c += 8) {
+            _mm256_store_ps(sr_f + c, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(Sr + c))));
+        }
+        for (int b = 0; b < B; ++b) {
+            const __m256 vdec = _mm256_set1_ps(decay[b]);
+            const float *kh = kh_b[b];
+            const float *qh = qh_b[b];
+            __m256 mkv = _mm256_setzero_ps();
+            for (int c = 0; c < hd; c += 8) {
+                const __m256 sv = _mm256_mul_ps(_mm256_load_ps(sr_f + c), vdec);
+                _mm256_store_ps(sr_f + c, sv);
+                mkv = _mm256_fmadd_ps(sv, _mm256_loadu_ps(kh + c), mkv);
+            }
+            const float delta = beta[b] * (vh_b[b][r] - hsum256_ps_qk(mkv));
+            const __m256 vdel = _mm256_set1_ps(delta);
+            __m256 mo = _mm256_setzero_ps();
+            uint16_t *Sr_snap = S_snaps[b] ? (S_snaps[b] + static_cast<std::size_t>(r) * static_cast<std::size_t>(hd)) : nullptr;
+            for (int c = 0; c < hd; c += 8) {
+                const __m256 sv = _mm256_fmadd_ps(vdel, _mm256_loadu_ps(kh + c), _mm256_load_ps(sr_f + c));
+                _mm256_store_ps(sr_f + c, sv);
+                if (Sr_snap) _mm_storeu_si128(reinterpret_cast<__m128i *>(Sr_snap + c), _mm256_cvtps_ph(sv, _MM_FROUND_TO_NEAREST_INT));
+                mo = _mm256_fmadd_ps(sv, _mm256_loadu_ps(qh + c), mo);
+            }
+            oh_b[b][r] = hsum256_ps_qk(mo);
+        }
+        for (int c = 0; c < hd; c += 8) {
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(Sr + c), _mm256_cvtps_ph(_mm256_load_ps(sr_f + c), _MM_FROUND_TO_NEAREST_INT));
+        }
+    }
+}
+
 // Ultra-Fast 1-Team Fused Q4_0 AVX-VNNI Hyper-Connections Mixer (B in 1..4, 4.50 bpw -> 1.89x less DDR4 & -160 MiB RAM!)
 // Parallelizes RMSNorm + L1-hot Q8_0 quantize inside the 1-team OMP region, uses 64-d tiled linear DDR4 streaming
 // for w_up (eliminating 288 KiB strides), and replaces 1.97M scalar std::expf calls with 8-wide AVX2 sigmoid!
@@ -530,12 +605,15 @@ inline void q4_dot_unpacked_vnni_xB(
     const float *wd, const uint8_t *q_unp, const BlockQ8_0 *xq_base,
     int nb, int b0, float *out_b) noexcept {
     static_assert(NB >= 1 && NB <= 4, "NB must be 1..4");
+    const BlockQ8_0 *xptrs[NB];
+    for (int j = 0; j < NB; ++j) xptrs[j] = xq_base + static_cast<std::size_t>(b0 + j) * static_cast<std::size_t>(nb);
+#if DEE_ARCH_ARM64
+    if (DEE_NEON_ENABLED()) { neon::dot_q4_unpacked_q8_0<NB>(wd, q_unp, xptrs, nb, out_b); return; }
+#endif
     const __m256i zero = _mm256_setzero_si256();
     __m256 acc0[NB], acc1[NB];
     float bias[NB];
     for (int j = 0; j < NB; ++j) { acc0[j] = _mm256_setzero_ps(); acc1[j] = _mm256_setzero_ps(); bias[j] = 0.0f; }
-    const BlockQ8_0 *xptrs[NB];
-    for (int j = 0; j < NB; ++j) xptrs[j] = xq_base + static_cast<std::size_t>(b0 + j) * static_cast<std::size_t>(nb);
     int blk = 0;
     for (; blk + 1 < nb; blk += 2) {
         const float wd0 = wd[blk], wd1 = wd[blk + 1];
@@ -1141,6 +1219,11 @@ inline void qwen4_qsa_flash_vnni_gqa8(
     alignas(32) uint8_t q_u8[G][256];
     float q_sc[G];
     for (int g = 0; g < G; ++g) q_sc[g] = q4_quantize_q_u8(q_8h + g * 256, q_u8[g], 256) * attn_scale;
+#if DEE_ARCH_ARM64
+    alignas(16) int8_t q_s8[G][256];
+    const bool use_neon = DEE_NEON_ENABLED();
+    if (use_neon) for (int g = 0; g < G; ++g) neon::qsa_q_u8_to_s8(q_u8[g], q_s8[g], 256);
+#endif
 
     alignas(32) float acc_o[G][256];
     float m_run[G], l_run[G];
@@ -1162,6 +1245,14 @@ inline void qwen4_qsa_flash_vnni_gqa8(
             const std::size_t hs = static_cast<std::size_t>(t) * static_cast<std::size_t>(n_kv_h) + static_cast<std::size_t>(kvh);
             const int8_t *kp = kc + hs * 256ULL;
             const float ksc = _cvtsh_ss(ks[hs]);
+#if DEE_ARCH_ARM64
+            if (use_neon) {
+                int32_t d8[G];
+                neon::qsa_dot8_s8_d256(&q_s8[0][0], kp, d8);
+                for (int g = 0; g < G; ++g) sc_tile[g][ti] = static_cast<float>(d8[g]) * (q_sc[g] * ksc);
+                continue;
+            }
+#endif
 
             __m256i kvec[8];
             __m256i ksum_v = zero;
@@ -1274,6 +1365,13 @@ inline void qwen4_qsa_flash_vnni_gqa8_causal_batch(
             l_run[b][g] = 0.0f;
         }
     }
+#if DEE_ARCH_ARM64
+    alignas(16) int8_t q_s8[MAX_BQ][G][256];
+    const bool use_neon = DEE_NEON_ENABLED();
+    if (use_neon)
+        for (int b = 0; b < B_q; ++b)
+            for (int g = 0; g < G; ++g) neon::qsa_q_u8_to_s8(q_u8[b][g], q_s8[b][g], 256);
+#endif
 
     const int n_total = start_pos + B_q;
     const __m256i ones_u8 = _mm256_set1_epi8(1);
@@ -1288,6 +1386,20 @@ inline void qwen4_qsa_flash_vnni_gqa8_causal_batch(
             const std::size_t hs = static_cast<std::size_t>(t) * static_cast<std::size_t>(n_kv_h) + static_cast<std::size_t>(kvh);
             const int8_t *kp = kc + hs * 256ULL;
             const float ksc = _cvtsh_ss(ks[hs]);
+#if DEE_ARCH_ARM64
+            if (use_neon) {
+                for (int b = 0; b < B_q; ++b) {
+                    if (t > start_pos + b) {
+                        for (int g = 0; g < G; ++g) sc_tile[b][g][ti] = -1e30f;
+                        continue;
+                    }
+                    int32_t d8[G];
+                    neon::qsa_dot8_s8_d256(&q_s8[b][0][0], kp, d8);
+                    for (int g = 0; g < G; ++g) sc_tile[b][g][ti] = static_cast<float>(d8[g]) * (q_sc[b][g] * ksc);
+                }
+                continue;
+            }
+#endif
 
             __m256i kvec[8];
             __m256i ksum_v = zero;

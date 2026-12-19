@@ -290,7 +290,11 @@ inline bool extract_pdf_via_ocr(const std::string &path, std::string &raw_out, s
     if (std::system("command -v pdftoppm >/dev/null 2>&1 && command -v tesseract >/dev/null 2>&1") != 0) {
         if (err_out) {
             *err_out = "PDF has no text layer and OCR fallback requires tesseract "
+#if defined(__APPLE__)
+                       "(install: brew install poppler tesseract tesseract-lang): " + path;
+#else
                        "(install: sudo apt install tesseract-ocr tesseract-ocr-pol): " + path;
+#endif
         }
         return false;
     }

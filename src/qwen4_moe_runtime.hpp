@@ -25,7 +25,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
-#include <immintrin.h>
+#include "platform/simd.hpp"
 #include <memory>
 #include <omp.h>
 #include <string>
@@ -33,7 +33,7 @@
 #include <unistd.h>
 #include <vector>
 #ifdef __GLIBC__
-#include <malloc.h>
+#include "platform/os.hpp"
 #endif
 
 namespace n100 {
@@ -1143,26 +1143,7 @@ struct Qwen4MoeRuntime {
                     const float alpha = ba_raw[DN_V_HEADS + vh];
                     const float sp = (alpha + L.ssm_dt_bias[vh] > 20.0f) ? (alpha + L.ssm_dt_bias[vh]) : std::log1p(std::exp(alpha + L.ssm_dt_bias[vh]));
                     const float decay = std::exp(L.ssm_a[vh] * sp);
-                    const __m256 vdec = _mm256_set1_ps(decay);
-                    alignas(32) float sr_f[DN_HDIM];
-                    for (int r = 0; r < DN_HDIM; ++r) {
-                        uint16_t *Sr = S + static_cast<std::size_t>(r) * DN_HDIM;
-                        __m256 mkv = _mm256_setzero_ps();
-                        for (int c = 0; c < DN_HDIM; c += 8) {
-                            const __m256 sv = _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(Sr + c))), vdec);
-                            _mm256_store_ps(sr_f + c, sv);
-                            mkv = _mm256_fmadd_ps(sv, _mm256_loadu_ps(kh + c), mkv);
-                        }
-                        const float delta = beta * (vh_p[r] - hsum256_ps_qk(mkv));
-                        const __m256 vdel = _mm256_set1_ps(delta);
-                        __m256 mo = _mm256_setzero_ps();
-                        for (int c = 0; c < DN_HDIM; c += 8) {
-                            const __m256 sv = _mm256_fmadd_ps(vdel, _mm256_loadu_ps(kh + c), _mm256_load_ps(sr_f + c));
-                            _mm_storeu_si128(reinterpret_cast<__m128i *>(Sr + c), _mm256_cvtps_ph(sv, _MM_FROUND_TO_NEAREST_INT));
-                            mo = _mm256_fmadd_ps(sv, _mm256_loadu_ps(qh + c), mo);
-                        }
-                        oh[r] = hsum256_ps_qk(mo);
-                    }
+                    qwen4_dn_head_recurrence_f16(S, qh, kh, vh_p, decay, beta, oh, DN_HDIM);
                     // Qwen4 exact gated norm: rms_norm(oh, ssm_norm) * sigmoid(z) (NOT silu!)
                     q4_rms_norm_vec(oh, L.ssm_norm.data(), oh, DN_HDIM, rms_eps);
                     for (int r = 0; r < DN_HDIM; ++r) oh[r] *= q4_sigmoid(zh[r]);
@@ -1878,46 +1859,14 @@ struct Qwen4MoeRuntime {
                         vh_b[b] = b_qkv[b] + 4096 + vh * DN_HDIM;
                         oh_b[b] = b_dn_out[b] + vh * DN_HDIM;
                     }
-                    alignas(32) float sr_f[DN_HDIM];
-                    for (int r = 0; r < DN_HDIM; ++r) {
-                        uint16_t *Sr = S + static_cast<std::size_t>(r) * DN_HDIM;
-                        for (int c = 0; c < DN_HDIM; c += 8) {
-                            _mm256_store_ps(sr_f + c, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(Sr + c))));
-                        }
-                        for (int b = 0; b < B; ++b) {
-                            const __m256 vdec = _mm256_set1_ps(decay_b[b][vh]);
-                            const float *kh = kh_b[b];
-                            const float *qh = qh_b[b];
-                            __m256 mkv = _mm256_setzero_ps();
-                            for (int c = 0; c < DN_HDIM; c += 8) {
-                                const __m256 sv = _mm256_mul_ps(_mm256_load_ps(sr_f + c), vdec);
-                                _mm256_store_ps(sr_f + c, sv);
-                                mkv = _mm256_fmadd_ps(sv, _mm256_loadu_ps(kh + c), mkv);
-                            }
-                            const float delta = beta_b[b][vh] * (vh_b[b][r] - hsum256_ps_qk(mkv));
-                            const __m256 vdel = _mm256_set1_ps(delta);
-                            __m256 mo = _mm256_setzero_ps();
-                            uint16_t *Sr_snap = (b < MAX_SNAPS && S_snaps[b]) ? (S_snaps[b] + static_cast<std::size_t>(r) * DN_HDIM) : nullptr;
-                            if (Sr_snap) {
-                                for (int c = 0; c < DN_HDIM; c += 8) {
-                                    const __m256 sv = _mm256_fmadd_ps(vdel, _mm256_loadu_ps(kh + c), _mm256_load_ps(sr_f + c));
-                                    _mm256_store_ps(sr_f + c, sv);
-                                    _mm_storeu_si128(reinterpret_cast<__m128i *>(Sr_snap + c), _mm256_cvtps_ph(sv, _MM_FROUND_TO_NEAREST_INT));
-                                    mo = _mm256_fmadd_ps(sv, _mm256_loadu_ps(qh + c), mo);
-                                }
-                            } else {
-                                for (int c = 0; c < DN_HDIM; c += 8) {
-                                    const __m256 sv = _mm256_fmadd_ps(vdel, _mm256_loadu_ps(kh + c), _mm256_load_ps(sr_f + c));
-                                    _mm256_store_ps(sr_f + c, sv);
-                                    mo = _mm256_fmadd_ps(sv, _mm256_loadu_ps(qh + c), mo);
-                                }
-                            }
-                            oh_b[b][r] = hsum256_ps_qk(mo);
-                        }
-                        for (int c = 0; c < DN_HDIM; c += 8) {
-                            _mm_storeu_si128(reinterpret_cast<__m128i *>(Sr + c), _mm256_cvtps_ph(_mm256_load_ps(sr_f + c), _MM_FROUND_TO_NEAREST_INT));
-                        }
+                    float dec_v[MAX_VB], beta_v[MAX_VB];
+                    uint16_t *snap_v[MAX_VB];
+                    for (int b = 0; b < B; ++b) {
+                        dec_v[b] = decay_b[b][vh];
+                        beta_v[b] = beta_b[b][vh];
+                        snap_v[b] = (b < MAX_SNAPS) ? S_snaps[b] : nullptr;
                     }
+                    qwen4_dn_head_recurrence_f16_batch(S, B, qh_b, kh_b, vh_b, dec_v, beta_v, oh_b, snap_v, DN_HDIM);
                     for (int b = 0; b < B; ++b) {
                         const float *zh = b_z[b] + vh * DN_HDIM;
                         q4_rms_norm_vec(oh_b[b], L.ssm_norm.data(), oh_b[b], DN_HDIM, rms_eps);
@@ -3349,9 +3298,7 @@ struct Qwen4MoeRuntime {
         igpu_h_chunk.shrink_to_fit();
         igpu_df_aux.clear();
         igpu_df_aux.shrink_to_fit();
-#ifdef __GLIBC__
-        malloc_trim(0);
-#endif
+        ::n100::platform::release_free_heap();
         return tot;
     }
 

@@ -8,7 +8,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <immintrin.h>
+#include "platform/simd.hpp"
 #include <limits>
 #include <numeric>
 #include <vector>

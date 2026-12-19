@@ -1,4 +1,5 @@
 #include "cli_line_editor.hpp"
+#include "platform/os.hpp"
 #include "cli_tui_renderer.hpp"
 #include "qwen4_cross_session_sam.hpp"
 #include "qwen4_hot_profile.hpp"
@@ -44,30 +45,9 @@ static void handle_sigint_chat(int) noexcept {
     }
 }
 
-static double read_cpu_temp_c() {
-    double best = -1.0;
-    for (int z = 0; z < 6; ++z) {
-        char p[64];
-        std::snprintf(p, sizeof(p), "/sys/class/thermal/thermal_zone%d/temp", z);
-        std::ifstream f(p);
-        double t = -1.0;
-        if (f >> t && t > best) best = t;
-    }
-    return best > 0.0 ? (best / 1000.0) : -1.0;
-}
+static double read_cpu_temp_c() { return n100::platform::max_cpu_temp_c(); }
 
-static int read_process_swap_mib() {
-    std::ifstream f("/proc/self/status");
-    std::string line;
-    while (std::getline(f, line)) {
-        if (line.rfind("VmSwap:", 0) == 0) {
-            std::istringstream iss(line.substr(7));
-            long kb = 0;
-            if (iss >> kb) return static_cast<int>(kb / 1024);
-        }
-    }
-    return 0;
-}
+static int read_process_swap_mib() { return static_cast<int>(n100::platform::process_swap_mib()); }
 
 enum class StatsMode { COMPACT, FULL, OFF };
 
@@ -110,29 +90,9 @@ static std::string unescape_msg_line(const std::string &s) {
     return out;
 }
 
-static double read_vmrss_mib() {
-    std::ifstream f("/proc/self/status");
-    std::string line;
-    while (std::getline(f, line)) {
-        if (line.rfind("VmRSS:", 0) == 0) {
-            double kb = 0.0;
-            if (std::sscanf(line.c_str(), "VmRSS: %lf kB", &kb) == 1) return kb / 1024.0;
-        }
-    }
-    return 0.0;
-}
+static double read_vmrss_mib() { return n100::platform::process_rss_mib(); }
 
-static double read_mem_available_mib() {
-    std::ifstream f("/proc/meminfo");
-    std::string line;
-    while (std::getline(f, line)) {
-        if (line.rfind("MemAvailable:", 0) == 0) {
-            double kb = 0.0;
-            if (std::sscanf(line.c_str(), "MemAvailable: %lf kB", &kb) == 1) return kb / 1024.0;
-        }
-    }
-    return 0.0;
-}
+static double read_mem_available_mib() { return n100::platform::system_available_mib(); }
 
 static void build_top_kp_dist(
     const float *logits, int V, float temp, int top_k, float top_p,
@@ -274,8 +234,8 @@ int main(int argc, char **argv) {
             "  --pdf-layout / --no-pdf-layout  Preserve multi-column PDF tables via pdftotext -layout (default: ON)\n"
             "  --probe-teal          Measure real SiLU(gate)*up channel sparsity & bottom-40%% L2 energy at exit\n"
             "  --profile-dense       Print micro-breakdown of dense_ms (prep/gemm/conv/rec/qsa) per token\n"
-            "  --hot-experts <N>     Pinned hot experts/layer (default: 144, auto-capped by [MEM-GUARD])\n"
-            "  --threads <N>         CPU OpenMP threads (default: 3)\n"
+            "  --hot-experts <N>     Pinned hot experts/layer (default: 144; macOS: 256), auto-capped by [MEM-GUARD]\n"
+            "  --threads <N>         CPU OpenMP threads (default: 3; macOS: number of P-cores)\n"
             "  --gen <N>             Max generated tokens (default: 256, or 512 in --chat)\n"
             "  --max-seq <N>         Max context length (default: 2048)\n"
             "  --temp <F>            Sampling temperature (default: 0.00 prompt / 0.60 chat)\n"
@@ -309,7 +269,12 @@ int main(int argc, char **argv) {
     std::string prompt;
     std::string system_prompt = "You are a helpful, concise assistant. Always reply in the same language as the user.";
     bool build_cache = false, native_mode = false, chat_mode = false, json_chat = false, no_think = false;
+#if DEE_OS_DARWIN
+    // No Vulkan iGPU path on macOS (Metal backend is Phase 5 of docs/PORTING_APPLE_M4.md): CPU B=4 prefill.
+    bool use_mtp = true, use_mtp_k2 = true, use_batch_prefill = true, use_igpu = false, use_igpu_decode = false;
+#else
     bool use_mtp = true, use_mtp_k2 = true, use_batch_prefill = true, use_igpu = true, use_igpu_decode = false;
+#endif
     bool use_q4_hc = true, probe_teal = false, profile_dense = false, use_suffix_spec = true, use_fr_spec_draft = true;
     bool engram_prune = false;
     float engram_prune_alpha = 0.025f, engram_prune_cold = 0.45f, engram_prune_hot = 0.25f;
@@ -318,7 +283,14 @@ int main(int argc, char **argv) {
     int mtp_pos_off = 0, mtp_cap_exps = 256;
     float mtp_conf_thresh = 0.55f, mtp_k2_conf = 0.90f;
     bool gen_set = false, temp_set = false, rp_set = false, pres_set = false, think_budget_set = false;
+#if DEE_OS_DARWIN
+    // Apple Silicon: one compute thread per P-core (E-cores stall OpenMP barriers).
+    // Default to all 256 experts hot; [MEM-GUARD] below caps it to what the
+    // unified memory can hold (16 GB -> ~150, >= 24 GB -> all 256, no cold I/O).
+    int hot_experts = 256, threads = n100::platform::performance_core_count(), max_gen = 256, max_seq = 2048, think_budget = 0, ue_think_budget = 48;
+#else
     int hot_experts = 144, threads = 3, max_gen = 256, max_seq = 2048, think_budget = 0, ue_think_budget = 48;
+#endif
     float temp = 0.0f, repeat_penalty = 1.0f, presence_penalty = 0.0f;
 
     for (int i = 2; i < argc; ++i) {
@@ -410,7 +382,7 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    // Automatic [MEM-GUARD] based on /proc/meminfo MemAvailable
+    // Automatic [MEM-GUARD] based on available system memory (Linux MemAvailable / macOS free+inactive+purgeable)
     if (!native_mode && hot_experts > 0) {
         const double avail_mib = read_mem_available_mib();
         const double mtp_mib = use_mtp ? (55.0 + static_cast<double>(mtp_cap_exps) * 1.69) : 0.0;
@@ -429,10 +401,18 @@ int main(int argc, char **argv) {
                 hot_experts = safe_max;
             }
         }
-        if (!use_mtp && use_suffix_spec && hot_experts > 152) {
+        if (!use_mtp && use_suffix_spec && hot_experts > 152 && n100::platform::system_total_mib() < 20000.0) {
             std::fprintf(stderr, "[SAM-ONLY] Note: --hot-experts %d > 152; lazy B=3..6 snapshots use ~180 MiB (recommended <= 152 to avoid swap on 16 GB RAM).\n", hot_experts);
         }
     }
+
+#if DEE_OS_DARWIN
+    // macOS has no CPU affinity: tag the main thread and every OpenMP worker
+    // as user-interactive compute so the scheduler keeps them on P-cores.
+    n100::platform::set_compute_thread_qos();
+    #pragma omp parallel num_threads(std::max(threads, 1))
+    { n100::platform::set_compute_thread_qos(); }
+#endif
 
     Qwen4MoeRuntime rt;
     rt.use_igpu_prefill = use_igpu && use_batch_prefill && !native_mode;
@@ -2187,7 +2167,11 @@ int main(int argc, char **argv) {
                     std::printf("%s  ✓ Copied last reply to clipboard (%zu B)%s\n",
                                 pal.ok, last_answer_text.size(), pal.rst);
                 } else {
+#if DEE_OS_DARWIN
+                    std::printf("%s  [pbcopy failed]%s\n", pal.warn, pal.rst);
+#else
                     std::printf("%s  [Missing xclip/xsel — install: sudo apt install xclip]%s\n", pal.warn, pal.rst);
+#endif
                 }
                 continue;
             }

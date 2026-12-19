@@ -4,12 +4,14 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 CLI_BIN="${ROOT_DIR}/build/dynamic_engram_cli"
+# shellcheck source=platform_env.sh
+source "${SCRIPT_DIR}/platform_env.sh"
 
 MODEL_DIR="${MODEL_DIR:-${HOME}/modele/Qwen4-35B-A3B}"
 MODEL_GGUF="${MODEL_GGUF:-${MODEL_DIR}/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf}"
 ENGRAM_FILE="${ENGRAM_FILE:-${MODEL_DIR}/engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file}"
 CACHE_FILE="${CACHE_FILE:-${MODEL_GGUF}.tiered_v2.n100cache}"
-THREADS="${THREADS:-$(nproc 2>/dev/null || echo 4)}"
+THREADS="${THREADS:-$(dee_cpu_count)}"
 FORCE=0
 
 for arg in "$@"; do
@@ -48,12 +50,12 @@ if [[ -f "${CACHE_FILE}" && ${FORCE} -eq 0 ]]; then
 fi
 
 OUT_DIR="$(dirname "${CACHE_FILE}")"
-AVAIL_GB="$(df -BG --output=avail "${OUT_DIR}" | tail -n1 | tr -dc '0-9')"
+AVAIL_GB="$(dee_free_gb "${OUT_DIR}")"
 if [[ -n "${AVAIL_GB}" && ${AVAIL_GB} -lt 11 ]]; then
   echo "WARNING: Only ${AVAIL_GB} GB free in ${OUT_DIR}. Building the tiered v2 cache needs ~10 GB." >&2
 fi
 
-echo "Building tiered v2 cache (one-time, ~10 GB output, this takes a few minutes on N100)..."
+echo "Building tiered v2 cache (one-time, ~10 GB output, this takes a few minutes)..."
 echo "  Model : ${MODEL_GGUF}"
 echo "  Engram: ${ENGRAM_FILE}"
 echo "  Output: ${CACHE_FILE}"

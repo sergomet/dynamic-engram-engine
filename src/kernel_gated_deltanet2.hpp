@@ -4,7 +4,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
-#include <immintrin.h>
+#include "platform/simd.hpp"
 #include <omp.h>
 
 namespace n100 {

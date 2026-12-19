@@ -303,7 +303,7 @@ public:
         if (std::memcmp(hdr.magic, "N100Q35C", 8) != 0 || hdr.version != 1) {
             throw std::runtime_error("Invalid Qwen3.5 cache magic/version");
         }
-        direct_fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
+        direct_fd = ::n100::platform::open_direct_ro(path);
         if (direct_fd < 0) direct_fd = ::open(path.c_str(), O_RDONLY);
     }
 

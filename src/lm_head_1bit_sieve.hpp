@@ -12,7 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <immintrin.h>
+#include "platform/simd.hpp"
 #include <omp.h>
 #include <vector>
 
@@ -126,6 +126,15 @@ struct FullRank1BitLmSieve {
     // Ultra-fast 1-bit FWHT-256 GEMV (2 row-blocks = 32 rows/step -> 2x L1D LUT reuse, ~18+ GB/s DDR4!)
     void compute_coarse_scores(const float *x, float *out_scores, int num_threads) {
         prepare_a2_4l_tile256_act(x, K, true, FWHT_SEED, act_scratch, nullptr);
+#if DEE_ARCH_ARM64
+        if (DEE_NEON_ENABLED()) {
+            const uint8_t *L = act_scratch.luts.data();
+            const float *S = act_scratch.x_scale.data();
+            const int32_t *X = act_scratch.x_bias.data();
+            neon::lut_gemm<2>(packed.data(), n_padded, K, &L, &S, &X, 1, &out_scores, num_threads);
+            return;
+        }
+#endif
         const int n_rb = n_padded / 16;
         const int ng = K / 256;
         const uint8_t *lut_base = act_scratch.luts.data();
@@ -336,6 +345,16 @@ struct FullRank1BitLmSieve {
         for (int b = 0; b < B; ++b) {
             prepare_a2_4l_tile256_act(xs[b], K, true, FWHT_SEED, acts[b], nullptr);
         }
+#if DEE_ARCH_ARM64
+        if (DEE_NEON_ENABLED()) {
+            const uint8_t *L[8];
+            const float *S[8];
+            const int32_t *X[8];
+            for (int b = 0; b < B; ++b) { L[b] = acts[b].luts.data(); S[b] = acts[b].x_scale.data(); X[b] = acts[b].x_bias.data(); }
+            neon::lut_gemm<2>(packed.data(), n_padded, K, L, S, X, B, out_scores, num_threads);
+            return;
+        }
+#endif
         const int n_rb = n_padded / 16;
         const int ng = K / 256;
         const std::size_t rb_stride = static_cast<std::size_t>(ng) * TILE_BYTES;

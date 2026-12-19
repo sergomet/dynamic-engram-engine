@@ -3,11 +3,32 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# shellcheck source=platform_env.sh
+source "${SCRIPT_DIR}/platform_env.sh"
 
-echo "=== dynamic-engram-engine: Environment Check & Build ==="
+echo "=== dynamic-engram-engine: Environment Check & Build (${DEE_OS}/${DEE_ARCH}) ==="
 
-# 1. Check required x86_64 CPU instruction sets
-if [[ -r /proc/cpuinfo ]]; then
+# 1. Check required CPU instruction sets
+if [[ "${DEE_OS}" == "Darwin" ]]; then
+  if [[ "${DEE_ARCH}" != "arm64" ]]; then
+    echo "ERROR: Intel Macs are not supported (no AVX-VNNI); use Apple Silicon or Linux x86_64." >&2
+    exit 1
+  fi
+  MISSING_FLAGS=()
+  for feat in FEAT_DotProd FEAT_I8MM FEAT_FP16; do
+    if [[ "$(sysctl -n "hw.optional.arm.${feat}" 2>/dev/null || echo 0)" != "1" ]]; then
+      MISSING_FLAGS+=("${feat}")
+    fi
+  done
+  CHIP="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo 'Apple Silicon')"
+  if [[ ${#MISSING_FLAGS[@]} -gt 0 ]]; then
+    echo "WARNING: ${CHIP} is missing ${MISSING_FLAGS[*]} (developed for Apple M4; M2+ expected to work)." >&2
+  else
+    SME="$(sysctl -n hw.optional.arm.FEAT_SME2 2>/dev/null || echo 0)"
+    echo "[OK] ${CHIP}: NEON + DotProd + I8MM + FP16$( [[ "${SME}" == "1" ]] && echo ' (+SME2)')."
+    echo "[OK] Performance cores: $(dee_default_threads) (default --threads)."
+  fi
+elif [[ -r /proc/cpuinfo ]]; then
   CPU_FLAGS="$(grep -m1 '^flags' /proc/cpuinfo || true)"
   MISSING_FLAGS=()
   for flag in avx2 fma f16c avx_vnni; do
@@ -26,34 +47,43 @@ if [[ -r /proc/cpuinfo ]]; then
 fi
 
 # 2. Check RAM
-if [[ -r /proc/meminfo ]]; then
-  TOTAL_MIB="$(awk '/^MemTotal:/ {printf "%d", $2/1024}' /proc/meminfo)"
+TOTAL_MIB="$(dee_total_mib)"
+if [[ ${TOTAL_MIB} -gt 0 ]]; then
   echo "[INFO] Detected RAM: ${TOTAL_MIB} MiB (16 GB recommended)."
   if [[ ${TOTAL_MIB} -lt 12000 ]]; then
     echo "WARNING: Less than 12 GB RAM detected. Lower --hot-experts (e.g. 64) when running." >&2
   fi
 fi
 
-# 3. Check compiler & CMake
+# 3. Check compiler, CMake (and OpenMP on macOS)
 if ! command -v cmake >/dev/null 2>&1 || (! command -v g++ >/dev/null 2>&1 && ! command -v clang++ >/dev/null 2>&1); then
   echo "ERROR: Missing CMake or C++20 compiler (g++ / clang++)." >&2
   echo "Install them first:" >&2
+  echo "  macOS (Apple Silicon):        xcode-select --install && brew install cmake libomp" >&2
   echo "  Ubuntu / Debian / Linux Mint: sudo apt update && sudo apt install -y build-essential cmake" >&2
   echo "  Fedora:                       sudo dnf install -y gcc-c++ cmake" >&2
   echo "  Arch Linux:                   sudo pacman -S --needed base-devel cmake" >&2
   exit 1
 fi
+if [[ "${DEE_OS}" == "Darwin" ]]; then
+  OMP_PREFIX="$(brew --prefix libomp 2>/dev/null || true)"
+  if [[ -z "${OMP_PREFIX}" || ! -f "${OMP_PREFIX}/include/omp.h" ]]; then
+    echo "ERROR: Apple Clang needs Homebrew's OpenMP runtime: brew install libomp" >&2
+    exit 1
+  fi
+  echo "[OK] Found libomp: ${OMP_PREFIX}"
+fi
 echo "[OK] Found cmake and C++ compiler."
 
 # 4. Configure, compile, and run smoke tests
-JOBS="$(nproc 2>/dev/null || echo 4)"
+JOBS="$(dee_cpu_count)"
 echo
 echo "Building with ${JOBS} job(s)..."
 cmake -S "${ROOT_DIR}" -B "${ROOT_DIR}/build"
 cmake --build "${ROOT_DIR}/build" -j"${JOBS}"
 
 echo
-echo "Running smoke tests (ctest)..."
+echo "Running smoke + kernel parity tests (ctest)..."
 ctest --test-dir "${ROOT_DIR}/build" --output-on-failure
 
 echo

@@ -1,3 +1,4 @@
+#include "platform/os.hpp"
 #include "qwen4_cross_session_sam.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_suffix_spec.hpp"
@@ -23,17 +24,7 @@
 
 using namespace n100;
 
-static double read_self_vmrss_mib() {
-    std::ifstream f("/proc/self/status");
-    std::string line;
-    while (std::getline(f, line)) {
-        if (line.rfind("VmRSS:", 0) == 0) {
-            double kb = 0.0;
-            if (std::sscanf(line.c_str(), "VmRSS: %lf kB", &kb) == 1) return kb / 1024.0;
-        }
-    }
-    return 0.0;
-}
+static double read_self_vmrss_mib() { return n100::platform::process_rss_mib(); }
 
 // Reversible whitespace-preserving tokenizer for self-contained unit testing (no 24 GB GGUF needed)
 struct ReversibleTestTokenizer {
