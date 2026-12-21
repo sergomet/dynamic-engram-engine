@@ -80,7 +80,7 @@ Full tables, methodology, and honest caveats are documented in [BENCHMARK.md](BE
 - **What runs natively:** the hot decode kernels (A2-4L/A2-8L LUT GEMV/GEMM, Q8_0 × Q8_0 / Q4_0 × Q8_0 / Q6_K × Q8_K dot products, Q8_0 × f32 dense GEMV, Q8_0 activation quantizer, `lm_head` 1-bit sieve, QSA flash-attention scores, Gated DeltaNet FP16-state recurrence, Hyper-Connection Q4_0 prefill, FP16 ↔ FP32 conversions) have native NEON/SDOT implementations that are **bit-exact** with the AVX2 kernels; every other AVX2 kernel is translated by the vendored [SIMDe](https://github.com/simd-everywhere/simde) headers (`third_party/simde`, MIT).
 - **Differences vs Linux:** cold experts are read with a `pread` pool on `F_NOCACHE` descriptors (no `io_uring`), the Vulkan iGPU prefill is disabled (CPU `B=4` prefill), `--threads` defaults to the number of P-cores, and `--hot-experts` defaults to 256 and is capped by `[MEM-GUARD]` to the available unified memory.
 - **Numerical oracle:** `DEE_FORCE_SIMDE=1` switches the same binary back to the original AVX2 kernels (via SIMDe); `tools/model_parity.sh` runs fixed greedy prompts in both modes and checks that the generated text is identical.
-- **Status:** kernel-level parity and micro-benchmarks are in [BENCHMARK.md](BENCHMARK.md#4-apple-m4-kernel-parity--micro-benchmarks); full-model decode (`tok/s`, memory, thermals) on M4 has not been benchmarked yet.
+- **Status:** on a 16 GB Mac mini M4 the full model decodes at **~20 tok/s** on the 4 P-cores (14.7 tok/s single-thread) and the native NEON path produces **byte-identical text** to the AVX2 oracle on all 8 parity prompts (deterministic 1-thread run). Kernel parity, micro-benchmarks and full-model numbers: [BENCHMARK.md §4](BENCHMARK.md#4-apple-m4-kernel-parity--micro-benchmarks). Thermals and long-context runs are not measured yet.
 
 ## Quickstart (Step by Step)
 
@@ -182,7 +182,8 @@ ctest --test-dir build --output-on-failure
 
 ### Full-model parity check (NEON vs AVX2 oracle, Apple Silicon)
 ```bash
-MODEL_DIR=/path/to/Qwen4-35B-A3B ./tools/model_parity.sh
+# Deterministic (1 thread): multi-threaded MoE accumulation order varies run to run
+THREADS=1 HOT_EXPERTS=64 MODEL_DIR=/path/to/Qwen4-35B-A3B ./tools/model_parity.sh
 # Options: GEN=128, MODES="neon", EXTRA_ARGS="--sam-only", THREADS=4, HOT_EXPERTS=152
 ```
 
@@ -207,7 +208,7 @@ MODEL_DIR=/path/to/Qwen4-35B-A3B ./tools/model_parity.sh
 ## Known Limitations
 
 - **Single-stream edge focus:** Designed for single-user interactive inference on constrained RAM, not multi-tenant serving or continuous batching.
-- **Architecture target:** Compiled with `-march=gracemont` (Intel N100 / Alder Lake-N) on x86_64; older CPUs without AVX-VNNI are not supported. The Apple Silicon (`arm64`) port is experimental: correct and tested at kernel level, not yet benchmarked end-to-end.
+- **Architecture target:** Compiled with `-march=gracemont` (Intel N100 / Alder Lake-N) on x86_64; older CPUs without AVX-VNNI are not supported. The Apple Silicon (`arm64`) port is experimental: bit-exact at kernel level and on the full model (1-thread greedy), with first end-to-end numbers in BENCHMARK §4.
 - **Sustained thermals:** Continuous multi-minute decode exceeds `72°C` on compact N100 cooling and induces EC/DPTF frequency cycling.
 - **No bundled weights:** You must supply your own Qwen4-35B-A3B GGUF, static Engram file, and tiered v2 cache (generated via `--build-cache`).
 
