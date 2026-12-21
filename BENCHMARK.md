@@ -106,5 +106,18 @@ Subtracting the document mean (`V1`) suppresses the `1004` (`19.6%`) ubiquitous 
 - SIMDe also converts FP16 ↔ FP32 element by element (`_mm256_cvtph_ps` / `_mm256_cvtps_ph`); these exact IEEE conversions are now native `FCVTL`/`FCVTN` in `src/platform/simd.hpp`, which made e.g. the SIMDe DeltaNet path itself ~3.9× faster (1.513 → 0.387 ms) and speeds up every kernel still running through SIMDe. The table rows above were measured before this change (oracle timings are now lower; native timings unchanged). With native conversions the float-only DeltaNet loop is translated almost 1:1, so NEON and SIMDe now run at parity there (decode 0.377 vs 0.340 ms; batched MTP-verify recurrence B=1/5/8: 0.18/0.66/0.98 ms on both paths); the native versions are kept as the bit-exact reference.
 - Dense Q8_0 × f32 GEMV (`gemv_ggml_avx2` type 8, 413 of 911 model tensors) is native and bit-exact but only ~1.05× faster: the 8-lane FMA chain that bit-exactness requires is latency-bound on both paths.
 - Bit-exactness against the **N100 build** additionally requires `-ffp-contract=off` on Clang (GCC in ISO mode never fuses `a*b+c`); the CMake files set it for every target.
-- Full-model decode (`tok/s`, `phys_footprint`, thermals) on M4 has **not been measured yet**; these are single-thread kernel timings only.
-- Reproduce the full-model oracle comparison on real weights with the same binary: `DEE_FORCE_SIMDE=1 ./ui/chat_dynamic.sh ...` (AVX2 kernels via SIMDe) vs the default (native NEON), with `--temp 0`.
+- Reproduce the full-model oracle comparison on real weights with `THREADS=1 HOT_EXPERTS=64 ./tools/model_parity.sh` (same binary, `DEE_FORCE_SIMDE=1` vs default).
+
+### Full model on M4 (Qwen4-35B-A3B UD-Q4_K_M + Engram Q8_0, tiered v2 cache)
+
+Greedy decode (`--temp 0 --no-mtp --no-suffix`, 64 tokens), 8 prompts (EN/PL/RO/DE, code, arithmetic) from `tools/model_parity.sh`, Mac mini M4 16 GB:
+
+| Mode | Threads | Hot experts | NEON tok/s (avg) | SIMDe tok/s (avg) | Text parity |
+| --- | --- | --- | --- | --- | --- |
+| Deterministic | 1 | 64 | **14.7** (13.4–15.5) | 10.2 (8.6–10.8) | **8/8 identical** |
+| Default | 4 (P-cores) | 82–152 (MEM-GUARD) | **19.8** (16.1–24.0) | 19.4 | n/a (non-deterministic, see below) |
+
+- **NEON is bit-exact end to end:** with 1 thread every prompt produces byte-identical text on the native and the SIMDe(AVX2) paths, and repeated runs are identical.
+- With more than one thread the runtime is **non-deterministic on every platform** (x86 included): the MoE expert jobs run under `schedule(dynamic, 1)` with per-thread float accumulators, so the summation order changes between runs (two NEON runs of the same prompt already differ). With 4 threads 5/8 prompts happened to match; all outputs stay correct and fluent.
+- The multi-threaded NEON/SIMDe tok/s are close because the 4-thread decode is dominated by cold-expert I/O and the hot-expert count MEM-GUARD picks from the free RAM at start-up (82–152 here), not by kernel time.
+- Startup 2.1–4.6 s, `phys_footprint` 2.8 GiB with 35 hot experts / 3.9 GiB with 64 / 7.2 GiB with 152. Cache build (`./ui/build_cache.sh`): 81 s for 9.98 GiB.

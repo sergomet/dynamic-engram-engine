@@ -9,6 +9,13 @@
 # On x86_64 run it with MODES=neon to record a reference transcript that can
 # be diffed against the arm64 one (OUT_DIR/<mode>/<n>.txt).
 #
+#
+# NOTE: with THREADS>1 the MoE expert jobs use schedule(dynamic) with per-thread
+# float accumulators, so the summation order (and the greedy text) varies from
+# run to run on every platform. For a strict NEON-vs-SIMDe text comparison use
+# THREADS=1 and a fixed HOT_EXPERTS that fits in RAM (MEM-GUARD may lower it).
+#
+#   THREADS=1 HOT_EXPERTS=64 ./tools/model_parity.sh      # deterministic parity
 #   MODEL_DIR=/path/to/Qwen4-35B-A3B ./tools/model_parity.sh
 #   GEN=128 MODES="neon" EXTRA_ARGS="--sam-only" ./tools/model_parity.sh
 # ============================================================================
@@ -65,8 +72,8 @@ for mode in ${MODES}; do
       --no-think --temp 0 --repeat-penalty 1.0 --gen "${GEN}" \
       "${EXTRA[@]}" --prompt "${PROMPTS[$i]}" > "${raw}" 2> "${OUT_DIR}/${mode}/${i}.err" || {
         echo "  [${mode}] prompt #${i}: CLI FAILED (see ${OUT_DIR}/${mode}/${i}.err)"; continue; }
-    # Generated text = stdout without the bracketed stats line(s).
-    grep -v '^\[[0-9.]* tok/s' "${raw}" > "${OUT_DIR}/${mode}/${i}.txt" || true
+    # Generated text = lines between the OUTPUT START/END markers, minus the stats line.
+    awk '/^--- OUTPUT END ---/{f=0} f && !/^\[[0-9.]* tok\/s/{print} /^--- OUTPUT START ---/{f=1}' "${raw}" > "${OUT_DIR}/${mode}/${i}.txt" || true
     stats="$(grep -o '^\[[0-9.]* tok/s.*VmRSS [0-9]* MiB\]' "${raw}" | tail -1 || true)"
     tps="$(sed -E 's/^\[([0-9.]+) tok\/s.*/\1/' <<< "${stats}")"
     rss="$(sed -E 's/.*VmRSS ([0-9]+) MiB\]/\1/' <<< "${stats}")"
@@ -82,7 +89,7 @@ if [[ " ${MODES} " == *" neon "* && " ${MODES} " == *" simde "* ]]; then
     if cmp -s "${OUT_DIR}/neon/${i}.txt" "${OUT_DIR}/simde/${i}.txt"; then
       same=$((same + 1))
     else
-      echo "  DIFF prompt #${i}:"; diff "${OUT_DIR}/simde/${i}.txt" "${OUT_DIR}/neon/${i}.txt" | head -6 | sed 's/^/    /'
+      echo "  DIFF prompt #${i}:"; { diff "${OUT_DIR}/simde/${i}.txt" "${OUT_DIR}/neon/${i}.txt" || true; } | head -6 | sed 's/^/    /'
     fi
   done
   echo "parity: ${same}/${total} prompts produce identical text (NEON vs SIMDe oracle)"
